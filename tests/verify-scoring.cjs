@@ -65,6 +65,23 @@ const projectedRows=[
   {id:'__vp_team__',solved:2,penalty:100,starred:true},
 ];
 if(context.test.projectedOfficialRank(projectedRows,projectedRows.at(-1))!==3)throw Error('projected official rank did not use the best equal-score position');
+const tiedRuns=[
+  {id:'a-ac',team:'a',problem:'A',time:42,status:'correct'},
+  {id:'b-ac',team:'b',problem:'A',time:42,status:'correct'},
+  {id:'d-ac',team:'d',problem:'A',time:45,status:'correct'},
+];
+const tiedOwn=[{id:'own-tie',problem:'A',contest_time_seconds:42,judged_at_ms:43000,status:'correct'}];
+const tied=context.test.compute(data,tiedRuns,tiedOwn,{...session,own_name:'ab'},100);
+const rankLabels=Object.fromEntries(tied.ordered.map(row=>[row.id,row.rankLabel]));
+if(rankLabels.a!=='1'||rankLabels.b!=='1'||rankLabels.d!=='3'||rankLabels.c!=='4'||rankLabels.__vp_team__!=='*'){
+  throw Error(`tied ranks, last-AC tie breaker, or starred exclusion failed: ${JSON.stringify(rankLabels)}`);
+}
+const pendingBeforeAC=context.test.compute(data,[
+  {id:'pending',team:'a',problem:'A',time:20,status:'pending'},
+  {id:'ac',team:'a',problem:'A',time:40,status:'correct'},
+],[],session,60);
+const pendingACCell=context.test.cellHtml(pendingBeforeAC.ordered.find(row=>row.id==='a'),data.problems[0],pendingBeforeAC.firstSolve);
+if(!pendingACCell.includes('1 + 1 tries'))throw Error('an accepted cell omitted an earlier pending submission');
 console.log('minute scoring, minute display, second-resolution replay and tie-break OK');
 
 const analysisData={duration:7200,penalty:1200,config:{frozen_time:3600},problems:[{id:'A',label:'A'},{id:'B',label:'B'}],teams:[
@@ -148,7 +165,7 @@ const mixedGroups={...thawData,teams:[
 const mixed=context.test.compute(mixedGroups,[
   {id:'1',team:'general',problem:'A',time:10,status:'correct'},
   {id:'2',team:'vocational',problem:'A',time:20,status:'correct'},
-],[],ccpc,100);
+],[],session,100);
 if(mixed.ordered.find(r=>r.id==='general').rankLabel!=='1'||mixed.ordered.find(r=>r.id==='vocational').rankLabel!=='2'||mixed.ordered.find(r=>r.id==='vocational').medalRank!==1)throw Error('global displayed rank or separate vocational medal rank failed');
 const thresholdData={...thawData,duration:7200,config:{frozen_time:3600},teams:Array.from({length:99},(_,i)=>({id:`threshold${i}`,name:`threshold${i}`,organization:'',group:['official'],sortorder:0}))};
 const thresholdBoard=context.test.compute(thresholdData,[],[],ccpc,100);
@@ -171,6 +188,12 @@ const afterVerdict=context.test.compute(submitOrderData,submitOrderRuns,delayedO
 if(afterVerdict.firstSolve.get('A')!=='__vp_team__')throw Error('first solve used verdict arrival order instead of submission time');
 const beforeFreezeDelayed=[{id:'before-freeze',problem:'A',contest_time_seconds:3599,submitted_at_ms:3599000,judged_at_ms:3700000,status:'correct'}];
 const pendingAtFreeze=context.test.compute(liveData,[],beforeFreezeDelayed,ccpc,3650);
+const pendingAndFrozen=context.test.compute(liveData,[],[
+  ...beforeFreezeDelayed,
+  {id:'during-freeze',problem:'A',contest_time_seconds:3610,judged_at_ms:3620000,status:'wrong_answer'},
+],ccpc,3650);
+const pendingFrozenCell=context.test.cellHtml(pendingAndFrozen.ordered.find(row=>row.id==='__vp_team__'),liveData.problems[0],pendingAndFrozen.firstSolve);
+if(!pendingFrozenCell.includes('0 + 2 tries'))throw Error('a frozen cell omitted the earlier pending submission');
 const resolvedDuringFreeze=context.test.compute(liveData,[],beforeFreezeDelayed,ccpc,3750);
 if(pendingAtFreeze.ordered.find(r=>r.id==='__vp_team__').states.get('A')?.pending!==1||resolvedDuringFreeze.ordered.find(r=>r.id==='__vp_team__').solved!==1)throw Error('pre-freeze submission did not update after its verdict arrived during freeze');
 console.log('continuous public ranks, separate medal groups and own live results during freeze OK');

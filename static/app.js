@@ -1,7 +1,7 @@
 const $=id=>document.getElementById(id);
 const state={session:null,data:null,history:null,submissions:[],submissionWindow:null,syncHealth:null,syncReadError:'',canManage:false,permissions:{home:false,analysis:false,submit:false},screen:'setup',view:'scoreboard',archiveId:null,clockStatus:null,catalog:[],localContests:[],catalogStale:false,catalogLoading:false,catalogStep:'series',browseSeries:'',browseYear:null,catalogError:'',qojObservation:null,qojContestInfo:null,qojLanguageInfo:null,debug:{enabled:false,elapsed_seconds:null}};
 let waitingSince=0,waitingStarting=false,matchSessionLoading=false,scheduledSessionLoading=false,passiveSessionLoading=false;
-let scrollQuietUntil=0,deferredRenderTimer=0,scoreboardIdentity='',lastBoardRenderAt=0,virtualBoardState=null,virtualScrollFrame=0,virtualTopSpacer=null,virtualBottomSpacer=null;
+let scrollQuietUntil=0,deferredRenderTimer=0,scoreboardIdentity='',lastBoardRenderAt=0,virtualBoardState=null,scoreboardViewportFrame=0,virtualTopSpacer=null,virtualBottomSpacer=null;
 const scoreboardRows=new Map();
 let analysisCache=null,analysisCohortSolved=null,analysisChartRange=null,analysisRankWindow=null;
 let liveStandingsCache=null;
@@ -11,15 +11,10 @@ let responsiveRender=null;
 const pendingReads=new Map();
 const pagePolls=new Set();
 const pageIsVisible=()=>typeof document==='undefined'||!document.hidden;
-if(typeof window!=='undefined')window.addEventListener('scroll',()=>{
+if(typeof window!=='undefined')window.addEventListener('scroll',event=>{
   if(!pageIsVisible())return;
   scrollQuietUntil=performance.now()+180;
-  if(virtualBoardState&&!virtualScrollFrame){
-    virtualScrollFrame=requestAnimationFrame(()=>{
-      virtualScrollFrame=0;
-      if(state.screen==='match'&&state.view==='scoreboard'&&virtualBoardState)patchScoreboardRows(virtualBoardState.rows,virtualBoardState.data,virtualBoardState.result,virtualBoardState.session,true);
-    });
-  }
+  if(event.target===document||event.target===window)requestScoreboardViewport();
 },{passive:true,capture:true});
 const ownId='__vp_team__';
 const escapeHtml=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -82,7 +77,8 @@ const hash=value=>{let h=2166136261;for(const c of String(value)){h^=c.charCodeA
 const sourceUrl=path=>`https://board.xcpcio.com/data/${path}/config.json`;
 const compareRuns=(a,b)=>a.time-b.time||String(a.id).localeCompare(String(b.id));
 const sortRuns=runs=>runs.sort(compareRuns);
-const compareRows=(a,b)=>a.sortorder-b.sortorder||b.solved-a.solved||a.penalty-b.penalty||a.lastAccepted-b.lastAccepted||a.name.localeCompare(b.name);
+const compareScores=(a,b)=>b.solved-a.solved||a.penalty-b.penalty||a.lastAccepted-b.lastAccepted;
+const compareRows=(a,b)=>a.sortorder-b.sortorder||compareScores(a,b)||a.name.localeCompare(b.name);
 
 function normalize(raw,contestPath=''){
   const config=raw.config;
@@ -271,11 +267,16 @@ function* replayScores(data,history,submissions,session,elapsed,revealFrozen=fal
   const visible=new Set(mode==='icpc'||time>=freeze?data.problems.map(p=>p.id):data.problems.filter(p=>accepted.get(p.id).size>=threshold).map(p=>p.id));
   const ordered=[...rows.values()].sort(compareRows);
   let officialRank=0,vocationRank=0,publicRank=0;
+  let previousRanked=null;
   for(const row of ordered){
     row.starred=row.group.includes('unofficial')||row.id===ownId;
     const group=medalGroupForTeam(row),eligible=group&&(!data.medalInfo?.eligibleTeams||data.medalInfo.eligibleTeams.get(group)?.has(row.id));
     row.medalRank=!eligible?null:group==='vocation'?++vocationRank:++officialRank;
-    row.rankLabel=row.starred?'*':String(++publicRank);
+    if(row.starred){row.rankLabel='*';continue}
+    publicRank++;
+    const tied=previousRanked&&row.sortorder===previousRanked.sortorder&&compareScores(row,previousRanked)===0;
+    row.rankLabel=tied?previousRanked.rankLabel:String(publicRank);
+    previousRanked=row;
   }
   return{ordered,visible,freeze,threshold,firstSolve,time,frozen};
 }
@@ -336,10 +337,12 @@ function cellHtml(row,problem,firstSolve,ownLabel=false){
   const cell=row.states.get(problem.id);
   const label=ownLabel?`<em class="own-problem-label">${escapeHtml(problem.label)}</em>`:'';
   if(!cell)return`<div class="cell blank">${label}</div>`;
-  if(cell.frozen)return`<div class="cell pending">${label}<b>&nbsp;</b><small>${cell.attempts} + ${cell.frozen} tries</small></div>`;
-  if(cell.accepted!==null&&cell.accepted!==undefined)return`<div class="cell ok ${firstSolve.get(problem.id)===row.id?'first':''}">${label}<b>${contestMinute(cell.accepted)}</b><small>${cell.attempts+1} ${cell.attempts?'tries':'try'}</small></div>`;
-  if(cell.pending)return`<div class="cell pending">${label}<b>&nbsp;</b><small>${cell.attempts} + ${cell.pending} tries</small></div>`;
-  return`<div class="cell wa">${label}<b>&nbsp;</b><small>${cell.attempts} ${cell.attempts===1?'try':'tries'}</small></div>`;
+  const solved=cell.accepted!=null;
+  const judged=cell.attempts+(solved?1:0);
+  const pending=cell.pending+(cell.frozen||0);
+  const tries=pending?`${judged} + ${pending} tries`:`${judged} ${judged===1?'try':'tries'}`;
+  const color=solved?(firstSolve.get(problem.id)===row.id?'ok first':'ok'):(pending?'pending':'wa');
+  return`<div class="cell ${color}">${label}<b>${solved?contestMinute(cell.accepted):'&nbsp;'}</b><small>${tries}</small></div>`;
 }
 
 function medalCutoffs(counts){
@@ -820,7 +823,7 @@ function scoreboardRowSignature(row,problems,result,session){
     const cell=row.states.get(problem.id),ownLabel=row.id===ownId&&session.mode==='ccpc'&&!result.visible.has(problem.id);
     return`${problem.id}:${cell?.attempts??''}:${cell?.pending??''}:${cell?.accepted??''}:${cell?.frozen??''}:${cell?.first??''}:${result.firstSolve.get(problem.id)===row.id?1:0}:${ownLabel?1:0}`;
   }).join(';');
-  return`${row.displayRankLabel}|${row.solved}|${row.penalty}|${row.medalRank??''}|${row.starred?1:0}|${cells}`;
+  return`${row.displayRankLabel??row.rankLabel}|${row.solved}|${row.penalty}|${row.medalRank??''}|${row.starred?1:0}|${cells}`;
 }
 
 function prepareScoreboardRow(row,data,result,session){
@@ -829,7 +832,7 @@ function prepareScoreboardRow(row,data,result,session){
   let node=scoreboardRows.get(row.id);
   if(!node){node=document.createElement('tr');node.dataset.teamId=row.id;scoreboardRows.set(row.id,node)}
   if(node.__xcpcSignature!==signature){
-    const rank=row.displayRankLabel,rankTitle=row.starred?'打星队伍，不计正式名次':'完整榜单中的正式名次';
+    const rank=row.displayRankLabel??row.rankLabel,rankTitle=row.starred?'打星队伍，不计正式名次':'完整榜单中的正式名次';
     node.className=`${row.id===ownId?'own':''} ${row.starred?'starred':''}`;
     node.innerHTML=`<td class="rank" title="${rankTitle}">${medal(data,row)}${escapeHtml(rank)}</td><td class="team"><strong>${row.starred?'<span class="star-mark" title="打星队伍，不占正式队伍奖牌名额">★ </span>':''}${escapeHtml(row.name)}</strong><small>${escapeHtml(row.organization)}</small></td><td class="solved">${row.solved}</td><td class="penalty">${formatPenalty(row.penalty)}</td>${problems.map(problem=>`<td class="problem">${cellHtml(row,problem,result.firstSolve,row.id===ownId&&session.mode==='ccpc'&&!result.visible.has(problem.id))}</td>`).join('')}`;
     node.__xcpcSignature=signature;
@@ -893,6 +896,57 @@ function patchScoreboardRows(rows,data,result,session,virtualOnly=false){
       if(!visibleIds.has(id))scoreboardRows.delete(id);
     }
   }
+}
+
+function requestScoreboardViewport(){
+  if(!virtualBoardState||scoreboardViewportFrame||!pageIsVisible()||state.screen!=='match'||state.view!=='scoreboard')return;
+  scoreboardViewportFrame=requestAnimationFrame(()=>{
+    scoreboardViewportFrame=0;
+    if(!pageIsVisible()||state.screen!=='match'||state.view!=='scoreboard')return;
+    const board=virtualBoardState;
+    if(board&&board.data===state.data&&board.session.session_id===state.session?.session_id){
+      patchScoreboardRows(board.rows,board.data,board.result,board.session,true);
+    }
+  });
+}
+
+function syncScoreboardHeadingScroll(){
+  const mirrorTable=$('pinnedScoreboardHead').parentElement;
+  mirrorTable.style.transform=`translateX(${-$('scoreboardScroll').scrollLeft}px)`;
+}
+
+function syncScoreboardHeading(){
+  if(!pageIsVisible()||state.screen!=='match'||state.view!=='scoreboard')return;
+  const source=$('thead');
+  if(!source.rows.length||!source.offsetWidth)return;
+
+  // Keep the semantic header in the table. Its visual copy sticks to the
+  // page outside the horizontal scroller, with the real column widths.
+  const frame=$('scoreboardFrame');
+  const frameRect=frame.getBoundingClientRect();
+  const headRect=source.getBoundingClientRect();
+  const bodyRect=$('tbody').getBoundingClientRect();
+  const navbarHeight=document.querySelector('.topbar').getBoundingClientRect().height;
+  const scrollLeft=$('scoreboardScroll').scrollLeft;
+  const columnWidths=Array.from(source.rows[0].cells,cell=>cell.getBoundingClientRect().width);
+
+  const mirror=$('pinnedScoreboardHead');
+  patchHtml(mirror,source.__xcpcHtml);
+  const mirrorTable=mirror.parentElement;
+  mirrorTable.style.left=`${headRect.left-frameRect.left+scrollLeft}px`;
+  mirrorTable.style.width=`${headRect.width}px`;
+  for(const [index,width] of columnWidths.entries()){
+    const cell=mirror.rows[0].cells[index];
+    cell.style.width=cell.style.minWidth=cell.style.maxWidth=`${width}px`;
+  }
+  frame.style.setProperty('--scoreboard-navbar-height',`${navbarHeight}px`);
+  frame.style.setProperty('--scoreboard-heading-height',`${headRect.height}px`);
+  frame.style.setProperty('--scoreboard-footer-space',`${Math.max(0,frameRect.bottom-bodyRect.bottom)}px`);
+  syncScoreboardHeadingScroll();
+  frame.classList.add('has-pinned-heading');
+
+  if(virtualBoardState)virtualBoardState.tableTop=bodyRect.top+window.scrollY;
+  requestScoreboardViewport();
 }
 
 function requestRender(){
@@ -961,12 +1015,12 @@ async function renderCurrent(){
   const filter=$('search').value.trim().toLowerCase(),group=$('groupFilter').value;
   if(lastStandingsView?.revision===revision&&lastStandingsView.filter===filter&&lastStandingsView.group===group){lastBoardRenderAt=performance.now();return}
   const displayRows=ownLive?result.ordered.map(row=>row.id===ownId?ownLive:row).sort(compareRows):result.ordered;
-  let totalRank=0;
-  for(const row of displayRows)row.displayRankLabel=row.starred?'*':String(++totalRank);
   if(ownRow)ownRow.displayRankLabel=`*(${projectedOfficialRank(result.ordered,ownRow)})`;
   const visibleProblems=data.problems.filter(p=>result.visible.has(p.id));
   const headings=session.mode==='ccpc'&&result.time<result.freeze?[...visibleProblems,...Array(data.problems.length-visibleProblems.length).fill(null)]:data.problems;
-  patchHtml($('thead'),`<tr><th class="rank">RANK</th><th class="team">TEAM</th><th class="score" colspan="2">SCORE</th>${headings.map(p=>`<th class="problem"><span class="${p?'':'unknown'}"${problemBadgeStyle(p)}>${escapeHtml(p?.label||'?')}</span></th>`).join('')}</tr>`);
+  const headerHtml=`<tr><th class="rank">RANK</th><th class="team">TEAM</th><th class="score" colspan="2">SCORE</th>${headings.map(p=>`<th class="problem"><span class="${p?'':'unknown'}"${problemBadgeStyle(p)}>${escapeHtml(p?.label||'?')}</span></th>`).join('')}</tr>`;
+  const headingChanged=$('thead').__xcpcHtml!==headerHtml;
+  patchHtml($('thead'),headerHtml);
   const matchesFilter=row=>{
     if(group==='own'&&row.id!==ownId)return false;
     if(group!=='all'&&group!=='own'&&!row.group.includes(group))return false;
@@ -974,7 +1028,8 @@ async function renderCurrent(){
   };
   const filtered=displayRows.filter(matchesFilter),filteredPublic=ownLive?result.ordered.filter(matchesFilter):filtered;
   patchScoreboardRows(filtered,data,result,session);
-  patchHtml($('statsFoot'),`<tr class="stats-row"><th colspan="4">SUMMARY</th>${headings.map(p=>{
+  const totalSolved=filteredPublic.reduce((sum,row)=>sum+row.solved,0);
+  patchHtml($('statsFoot'),`<tr class="stats-row"><th scope="row" colspan="2">SUMMARY</th><td class="solved" title="总通过题数">${totalSolved}</td><td class="penalty"></td>${headings.map(p=>{
     if(!p)return'<td class="stats-hidden"></td>';
     let solved=0,wrong=0,pending=0,first=Infinity;
     for(const row of filteredPublic){
@@ -990,6 +1045,8 @@ async function renderCurrent(){
   $('boardRuleNote').textContent=(session.scenario==='adjusted'?'减弱开题提示训练情景 · ':'')+'成绩按提交时刻计分，待判结果在同步后更新。';
   lastStandingsView={revision,filter,group};
   lastBoardRenderAt=performance.now();
+  if(headingChanged)syncScoreboardHeading();
+  requestScoreboardViewport();
 }
 
 function tickClock(){
@@ -2002,6 +2059,7 @@ function switchMatchView(view){
   for(const [key,id] of [['home','home'],['analysis','analysis'],['scoreboard','match']]){
     $(id).classList.toggle('hidden',view!==key);$(key+'Nav').classList.toggle('active',view===key);
   }
+  if(view==='scoreboard')requestScoreboardViewport();
 }
 async function openSharedView(view){
   if(state.screen!=='match'||!mayView(view)||view==='analysis'&&!state.session?.revealed_at_ms)return;
@@ -2150,12 +2208,22 @@ document.addEventListener('xcpc-submit-bridge-disconnected',()=>{
     $('retrySubmitForm').textContent='Reload page';$('retrySubmitForm').classList.remove('hidden');
   }
 });
+window.addEventListener('resize',requestScoreboardViewport,{passive:true});
+$('scoreboardScroll').addEventListener('scroll',syncScoreboardHeadingScroll,{passive:true});
+const scoreboardHeadingObserver=new ResizeObserver(syncScoreboardHeading);
+for(const element of [document.querySelector('.topbar'),$('scoreboardScroll'),$('thead'),$('statsFoot')]){
+  scoreboardHeadingObserver.observe(element);
+}
 document.addEventListener('visibilitychange',()=>{
-  if(pageIsVisible()){resumePageState();return}
+  if(pageIsVisible()){
+    syncScoreboardHeading();
+    resumePageState();
+    return;
+  }
   for(const controller of pagePolls)controller.abort();
   if(resumeTimer){clearTimeout(resumeTimer);resumeTimer=0}
   if(renderFrame){cancelAnimationFrame(renderFrame);renderFrame=0}
-  if(virtualScrollFrame){cancelAnimationFrame(virtualScrollFrame);virtualScrollFrame=0}
+  if(scoreboardViewportFrame){cancelAnimationFrame(scoreboardViewportFrame);scoreboardViewportFrame=0}
   if(deferredRenderTimer){clearTimeout(deferredRenderTimer);deferredRenderTimer=0}
   if(clockTickTimer){clearTimeout(clockTickTimer);clockTickTimer=0}
 });

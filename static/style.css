@@ -10,9 +10,14 @@
 .contest-strip span{font-size:17px}
 .match-tools{max-width:1420px}
 #scoreboard{font-size:14px}
-#scoreboard thead th{font-size:13px;font-weight:700}
-#scoreboard th.problem span{width:39px;height:36px;font-size:18px;font-weight:700;background:var(--badge,#f8f9fa);color:var(--badge-fg,#111);border-color:var(--badge-border,#c9cdd1);border-radius:7px}
-#scoreboard th.problem span.unknown{background:#f5f5f5;color:#777}
+#scoreboard thead th,.scoreboard-heading th{position:static;font-size:13px;font-weight:700}
+#scoreboard th.problem span,.scoreboard-heading th.problem span{width:39px;height:36px;font-size:18px;font-weight:700;background:var(--badge,#f8f9fa);color:var(--badge-fg,#111);border-color:var(--badge-border,#c9cdd1);border-radius:7px}
+#scoreboard th.problem span.unknown,.scoreboard-heading th.problem span.unknown{background:#f5f5f5;color:#777}
+.scoreboard-frame{position:relative}
+.scoreboard-heading-track{position:absolute;inset:0 0 var(--scoreboard-footer-space,0px);z-index:4;pointer-events:none;overflow-anchor:none}
+.scoreboard-heading{position:sticky;top:var(--scoreboard-navbar-height,54px);height:var(--scoreboard-heading-height,0px);overflow:hidden}
+.scoreboard-heading table{position:absolute;top:0;min-width:0;margin:0}
+.scoreboard-frame.has-pinned-heading #thead{opacity:0}
 #scoreboard tbody td.rank{font-size:15px}
 #scoreboard tbody td.team strong{font-size:15px;line-height:1.15}
 #scoreboard tbody td.team small{font-size:13px;line-height:1.2}
