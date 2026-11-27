@@ -1,5 +1,10 @@
 const $=id=>document.getElementById(id);
-const state={session:null,data:null,history:null,submissions:[],submissionWindow:null,syncHealth:null,syncReadError:'',canManage:false,permissions:{home:false,analysis:false,submit:false},screen:'setup',view:'scoreboard',archiveId:null,clockStatus:null,catalog:[],localContests:[],catalogStale:false,catalogLoading:false,catalogStep:'series',browseSeries:'',browseYear:null,catalogError:'',qojObservation:null,qojContestInfo:null,qojLanguageInfo:null,debug:{enabled:false,elapsed_seconds:null}};
+const state={session:null,data:null,history:null,submissions:[],submissionWindow:null,syncHealth:null,syncReadError:'',canManage:false,permissions:{home:false,analysis:false,submit:false},screen:'loading',view:'scoreboard',archiveId:null,clockStatus:null,catalog:[],localContests:[],catalogStale:false,catalogLoading:false,catalogStep:'series',browseSeries:'',browseYear:null,catalogError:'',qojObservation:null,qojContestInfo:null,qojLanguageInfo:null,debug:{enabled:false,elapsed_seconds:null}};
+let pageLoadVersion=0;
+let loadedContest=null;
+let pageEpoch=0,pageSuspended=false,resumeNeeded=false;
+let lastPageActivityAt=0;
+let lastPageActivityWallAt=0,pageHiddenAt=0,pageHiddenWallAt=0;
 let waitingSince=0,waitingStarting=false,matchSessionLoading=false,scheduledSessionLoading=false,passiveSessionLoading=false;
 let scrollQuietUntil=0,deferredRenderTimer=0,scoreboardIdentity='',lastBoardRenderAt=0,virtualBoardState=null,scoreboardViewportFrame=0,virtualTopSpacer=null,virtualBottomSpacer=null;
 const scoreboardRows=new Map();
@@ -8,9 +13,11 @@ let liveStandingsCache=null;
 let lastStandingsView=null;
 let renderFrame=0,resumeTimer=0,resumeRefresh=null,clockTickTimer=0;
 let responsiveRender=null;
+let scoreboardPaintGeneration=0;
 const pendingReads=new Map();
 const pagePolls=new Set();
-const pageIsVisible=()=>typeof document==='undefined'||!document.hidden;
+const pageIsVisible=()=>!pageSuspended&&(typeof document==='undefined'||!document.hidden);
+const pageInterrupted=()=>Object.assign(Error('页面已暂停，返回后自动更新'),{name:'AbortError'});
 if(typeof window!=='undefined')window.addEventListener('scroll',event=>{
   if(!pageIsVisible())return;
   scrollQuietUntil=performance.now()+180;
@@ -22,15 +29,18 @@ const api=(url,{pagePoll=false,...options}={})=>{
   const read=(options.method||'GET').toUpperCase()==='GET',shared=read&&!options.signal;
   if(shared&&pendingReads.has(url))return pendingReads.get(url);
   const request=(async()=>{
+    const epoch=pageEpoch;
     const controller=read&&!options.signal?new AbortController():null;
-    if(pagePoll&&controller)pagePolls.add(controller);
+    if(controller)pagePolls.add(controller);
     const timeout=/^\/api\/(session|submissions|submission-sync-status|debug-time|qoj-vp-observation|qoj-contest-info)(?:\?|$)/.test(url)?8000:45000;
     const timer=controller?setTimeout(()=>controller.abort(),timeout):null;
     try{
       const response=await fetch(url,{cache:/^\/api\/contest\?/.test(url)?'no-cache':'no-store',...options,...(controller?{signal:controller.signal}:{})});
-      const body=await response.json();if(!response.ok){const error=Error(body.error||response.statusText);error.status=response.status;throw error}return body;
-    }catch(error){if(controller?.signal.aborted)throw Error('与主机连接超时，正在重试');throw error}
-    finally{if(timer!==null)clearTimeout(timer);if(pagePoll)pagePolls.delete(controller)}
+      if(read&&epoch!==pageEpoch)throw pageInterrupted();
+      const body=await response.json();if(read&&epoch!==pageEpoch)throw pageInterrupted();
+      if(!response.ok){const error=Error(body.error||response.statusText);error.status=response.status;throw error}return body;
+    }catch(error){if(read&&epoch!==pageEpoch)throw pageInterrupted();if(controller?.signal.aborted)throw Error('与主机连接超时，正在重试');throw error}
+    finally{if(timer!==null)clearTimeout(timer);pagePolls.delete(controller)}
   })();
   if(shared){pendingReads.set(url,request);const clear=()=>{if(pendingReads.get(url)===request)pendingReads.delete(url)};request.then(clear,clear)}
   return request;
@@ -43,6 +53,21 @@ const requestUuid=()=>{
   const hex=[...bytes].map(byte=>byte.toString(16).padStart(2,'0')).join('');return`${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
 };
 const mayView=view=>state.canManage||Boolean(state.permissions[view]);
+const defaultMatchView=()=>!state.canManage&&mayView('home')?'home':'scoreboard';
+const allowedMatchView=view=>view==='home'&&mayView('home')||view==='analysis'&&mayView('analysis')&&Boolean(state.session?.revealed_at_ms)?view:'scoreboard';
+function pageAddress(){
+  const url=new URL(location.href),path=url.pathname.replace(/\/+$/,'')||'/';
+  return{path,view:({'/home':'home','/board':'scoreboard','/scoreboard':'scoreboard','/analysis':'analysis'})[path]||url.searchParams.get('view'),archiveId:url.searchParams.get('history')};
+}
+function syncPageAddress(replace=false){
+  let path=state.screen==='setup'?'/settings':state.screen==='match'?({home:'/home',scoreboard:'/board',analysis:'/analysis'})[state.view]:'/waiting';
+  const query=new URLSearchParams();
+  if(state.archiveId&&state.screen==='match')query.set('history',state.archiveId);
+  if(state.screen==='scheduled'&&state.view!=='scoreboard')query.set('view',state.view);
+  if(query.size)path+='?'+query;
+  for(const [name,target] of [['home','/home'],['scoreboard','/board'],['analysis','/analysis']])$(name+'Nav').href=target+(state.archiveId?'?history='+encodeURIComponent(state.archiveId):'');
+  if(location.pathname+location.search!==path)window.history[replace?'replaceState':'pushState'](null,'',path);
+}
 const maySubmit=()=>state.screen==='match'&&!state.archiveId&&mayView('submit')&&mayView('home');
 const mayReadSource=()=>state.screen==='match'&&mayView('home')&&(state.canManage||!state.archiveId);
 const canFetchSource=()=>mayReadSource()&&(!state.canManage||document.documentElement.dataset.xcpcSubmitBridge==='1');
@@ -74,7 +99,7 @@ const formatClock=seconds=>{const minutes=contestMinute(seconds);return `${Strin
 const statusType=value=>{const s=String(value||'').toUpperCase();if(['CORRECT','AC','ACCEPTED'].includes(s))return'correct';if(['PENDING','JUDGING','WAITING','PREPARING','RUNNING','COMPILING','SUBMITTED','FROZEN'].includes(s))return'pending';if(['CE','COMPILE_ERROR','COMPILATION_ERROR'].includes(s))return'compile_error';if(['IGNORED','SYSTEM_ERROR','TOO_LATE','SKIPPED','CANCELED','CANCELLED','JUDGEMENT_FAILED','CONFIGURATION_ERROR','FILE_ERROR','QUEUED','SENDING','AWAITING_SYNC','SEND_UNCERTAIN','SEND_FAILED','SEND_CANCELLED'].includes(s))return'ignored';return'incorrect'};
 const nameOf=value=>value&&typeof value==='object'?(value.texts?.['zh-CN']||value['zh-CN']||value.fallback||value.texts?.en||value.en||Object.values(value.texts||{})[0]||''):String(value??'');
 const hash=value=>{let h=2166136261;for(const c of String(value)){h^=c.charCodeAt(0);h=Math.imul(h,16777619)}return h>>>0};
-const sourceUrl=path=>`https://board.xcpcio.com/data/${path}/config.json`;
+const sourceUrl=path=>`https://board-data.xcpcio.com/data/${path}/config.json`;
 const compareRuns=(a,b)=>a.time-b.time||String(a.id).localeCompare(String(b.id));
 const sortRuns=runs=>runs.sort(compareRuns);
 const compareScores=(a,b)=>b.solved-a.solved||a.penalty-b.penalty||a.lastAccepted-b.lastAccepted;
@@ -148,10 +173,12 @@ function resolveMedals(data,contestPath=''){
   return{counts,source:knownPreset?'preset':'estimated',rule,basis,eligibleTeams};
 }
 
-function adjustedRuns(data){
+function* adjustedRunSteps(data){
   const groups=new Map(),firstAccepted=new Map(),firstAttempts=new Map(),acceptedByTeam=new Map(data.teams.map(team=>[team.id,[]]));
   const scenarioSalt=String(data.config.contest_name||'contest');
+  let processed=0;
   for(const run of data.runs){
+    if((processed++&255)===0)yield;
     const key=run.team+'|'+run.problem;
     if(!groups.has(key)){
       groups.set(key,{team:run.team,problem:run.problem,first:run.time,runs:[],accepted:false});
@@ -173,6 +200,7 @@ function adjustedRuns(data){
   const finalCounts=data.teams.map(team=>acceptedByTeam.get(team.id)?.length||0);
   const out=[];
   for(const[key,item]of groups){
+    if((processed++&15)===0)yield;
     const signal=Math.min(firstAccepted.get(item.problem)??Infinity,firstAttempts.get(item.problem)?.[2]??Infinity);
     let discoveryDelay=0,weakness=.5;
     if(Number.isFinite(signal)&&item.first>signal){
@@ -200,6 +228,7 @@ function adjustedRuns(data){
   }
   return sortRuns(out);
 }
+function adjustedRuns(data){const steps=adjustedRunSteps(data);let step;do{step=steps.next()}while(!step.done);return step.value}
 
 const submissionContestTime=(submission,session)=>{const direct=Number(submission.contest_time_seconds);return Number.isFinite(direct)?direct:(Number(submission.submitted_at_ms)-session.start_at_ms)/1000};
 const isLocalSendAttempt=row=>Boolean(row.from_submit&&!row.qoj_id);
@@ -315,15 +344,173 @@ function liveStandings(data,history,submissions,session,elapsed){
   // Phase labels still follow time between submission events and at the deadline.
   return{result:{...liveStandingsCache.result,time},ownLive:liveStandingsCache.ownLive,revision:liveStandingsCache};
 }
-async function responsiveStandings(data,history,submissions,session,elapsed,stillNeeded){
-  const key=standingsKey(data,history,submissions,session,elapsed),time=Math.min(data.duration,Math.max(0,elapsed));
+async function responsiveStandings(data,history,submissions,session,elapsed,stillNeeded,view='scoreboard'){
+  const key=standingsKey(data,history,submissions,session,elapsed)+':'+view,time=Math.min(data.duration,Math.max(0,elapsed));
   if(!liveStandingsCache||liveStandingsCache.data!==data||liveStandingsCache.history!==history||liveStandingsCache.key!==key){
-    const result=await computeCooperatively(data,history,submissions,session,elapsed,stillNeeded);
+    let snapshot;
+    try{snapshot=await computeStandingsInWorker(data,history,submissions,session,elapsed,view)}
+    catch(error){if(error.name==='AbortError')return null}
+    if(!stillNeeded())return null;
+    const result=snapshot?.result||await computeCooperatively(data,history,submissions,session,elapsed,stillNeeded);
     if(!result||!stillNeeded())return null;
-    const ownLive=result.frozen?compute({...data,teams:[]},[],submissions,session,elapsed,true,true).ordered[0]:null;
-    liveStandingsCache={data,history,key,result,ownLive};
+    const ownLive=snapshot?snapshot.ownLive:result.frozen?compute({...data,teams:[]},[],submissions,session,elapsed,true,true).ordered[0]:null;
+    liveStandingsCache={data,history,key,result,ownLive,rank:snapshot?.rank};
   }
-  return{result:{...liveStandingsCache.result,time},ownLive:liveStandingsCache.ownLive,revision:liveStandingsCache};
+  return{result:{...liveStandingsCache.result,time},ownLive:liveStandingsCache.ownLive,rank:liveStandingsCache.rank,revision:liveStandingsCache};
+}
+
+let standingsWorker=null,standingsWorkerDisabled=false,calculationId=0;
+function packRunColumns(runs){
+  const ids=[],tables=[[],[],[]],lookups=tables.map(()=>new Map()),indices=new Uint32Array(runs.length*3),times=new Float64Array(runs.length);
+  for(let i=0;i<runs.length;i++){
+    const run=runs[i];ids.push(run.id);times[i]=run.time;
+    for(const[field,value]of [[0,run.team],[1,run.problem],[2,run.status]]){
+      if(!lookups[field].has(value)){lookups[field].set(value,tables[field].length);tables[field].push(value)}
+      indices[i*3+field]=lookups[field].get(value);
+    }
+  }
+  return{ids,tables,indices,times};
+}
+async function unpackRunColumns(columns,stillNeeded){
+  const runs=[],{ids,tables,indices,times}=columns;let sliceStart=steadyNow();
+  for(let i=0;i<ids.length;i++){
+    if((i&255)===0){
+      if(!stillNeeded())throw pageInterrupted();
+      if(steadyNow()-sliceStart>=4){await yieldPageTask();sliceStart=steadyNow()}
+    }
+    runs.push({id:ids[i],team:tables[0][indices[i*3]],problem:tables[1][indices[i*3+1]],time:times[i],status:tables[2][indices[i*3+2]]});
+  }
+  return runs;
+}
+function packStandingsRows(rows,data){
+  const teamLookup=new Map(data.teams.map((team,index)=>[team.id,index])),problemLookup=new Map(data.problems.map((problem,index)=>[problem.id,index]));
+  const teamIndices=new Uint32Array(rows.length),scores=new Float64Array(rows.length*7);
+  const count=rows.reduce((sum,row)=>sum+row.states.size,0),cellIndices=new Uint32Array(count*2),cellValues=new Float64Array(count*5);let cellIndex=0;
+  rows.forEach((row,index)=>{
+    teamIndices[index]=row.id===ownId?data.teams.length:teamLookup.get(row.id);
+    scores.set([row.solved,row.penalty,row.lastAccepted,row.penaltySeconds??NaN,row.medalRank??NaN,row.rankLabel==='*'?NaN:Number(row.rankLabel),Number(row.starred)],index*7);
+    for(const[problem,cell]of row.states){
+      cellIndices.set([index,problemLookup.get(problem)],cellIndex*2);
+      cellValues.set([cell.attempts,cell.pending,cell.accepted??NaN,cell.first,cell.frozen??NaN],cellIndex*5);cellIndex++;
+    }
+  });
+  return{teamIndices,scores,cellIndices,cellValues};
+}
+async function unpackStandingsRows(columns,data,session,stillNeeded){
+  const {teamIndices,scores,cellIndices,cellValues}=columns,rows=[];let sliceStart=steadyNow();
+  const checkpoint=async()=>{if(!stillNeeded())throw pageInterrupted();if(steadyNow()-sliceStart>=4){await yieldPageTask();sliceStart=steadyNow()}};
+  for(let index=0;index<teamIndices.length;index++){
+    if((index&63)===0)await checkpoint();
+    const team=teamIndices[index]===data.teams.length?{id:ownId,name:session.own_name,organization:'本次 VP',group:['unofficial'],sortorder:0}:data.teams[teamIndices[index]],offset=index*7;
+    const row={...team,solved:scores[offset],penalty:scores[offset+1],lastAccepted:scores[offset+2],states:new Map()};
+    if(!Number.isNaN(scores[offset+3]))row.penaltySeconds=scores[offset+3];
+    row.starred=Boolean(scores[offset+6]);row.medalRank=Number.isNaN(scores[offset+4])?null:scores[offset+4];
+    row.rankLabel=Number.isNaN(scores[offset+5])?'*':String(scores[offset+5]);rows.push(row);
+  }
+  for(let index=0;index<cellIndices.length/2;index++){
+    if((index&255)===0)await checkpoint();
+    const offset=index*5,cell={attempts:cellValues[offset],pending:cellValues[offset+1],accepted:Number.isNaN(cellValues[offset+2])?null:cellValues[offset+2],first:cellValues[offset+3]};
+    if(!Number.isNaN(cellValues[offset+4]))cell.frozen=cellValues[offset+4];
+    rows[cellIndices[index*2]].states.set(data.problems[cellIndices[index*2+1]].id,cell);
+  }
+  if(!stillNeeded())throw pageInterrupted();return rows;
+}
+function calculationWorkerSource(){
+  // Use the same scoring functions in both threads; do not maintain a second ruleset.
+  return`const ownId='__vp_team__';\n${Object.entries(calculationFunctions).map(([name,fn])=>`const ${name}=${fn.toString()};`).join('\n')}
+let data,history;
+self.onmessage=({data:message})=>{
+  if(message.kind==='load'){data=message.data;history=message.history;return}
+  self.postMessage({id:message.id,started:true});
+  try{
+    const {session,submissions,elapsed,view}=message;let value,transfer=[];
+    if(message.kind==='prepare'){
+      data=normalize(data,message.path);history=message.scenario==='adjusted'?adjustedRuns(data):data.runs;
+      const runs=packRunColumns(data.runs),adjusted=history===data.runs?null:packRunColumns(history);
+      value={data:{...data,runs},history:adjusted};
+      for(const columns of [runs,adjusted])if(columns)transfer.push(columns.indices.buffer,columns.times.buffer);
+    }else if(message.kind==='analysis')value=buildContestAnalysis(data,history,submissions,session);
+    else{
+      const result=compute(data,history,submissions,session,elapsed,false,true);
+      const ownLive=result.frozen?compute({...data,teams:[]},[],submissions,session,elapsed,true,true).ordered[0]:null;
+      const own=ownLive||result.ordered.find(row=>row.id===ownId),rank=projectedOfficialRank(result.ordered,own);
+      if(view==='home')result.ordered=own?[own]:[];
+      else{
+        result.ordered=packStandingsRows(result.ordered,data);
+        for(const key of ['teamIndices','scores','cellIndices','cellValues'])transfer.push(result.ordered[key].buffer);
+      }
+      value={result,ownLive,rank,...(view==='home'?{}:{packedRows:true})};
+    }
+    self.postMessage({id:message.id,value},transfer);
+  }catch(error){self.postMessage({id:message.id,error:error.message})}
+};`;
+}
+function stopCalculationWorker(error=pageInterrupted()){
+  const active=standingsWorker;if(!active)return;
+  standingsWorker=null;active.worker.terminate();URL.revokeObjectURL(active.url);
+  for(const pending of active.pending.values()){clearTimeout(pending.timer);pending.reject(error)}
+}
+function calculateInWorker(data,history,task){
+  if(standingsWorkerDisabled||typeof Worker==='undefined')return Promise.resolve(null);
+  if(standingsWorker&&(standingsWorker.data!==data||standingsWorker.history!==history))stopCalculationWorker();
+  if(!standingsWorker){
+    try{
+      const url=URL.createObjectURL(new Blob([calculationWorkerSource()],{type:'text/javascript'})),worker=new Worker(url);
+      const active={worker,url,data,history,pending:new Map()};standingsWorker=active;
+      worker.onmessage=({data:message})=>{
+        const pending=active.pending.get(message.id);if(!pending)return;
+        clearTimeout(pending.timer);
+        if(message.started){
+          pending.timer=setTimeout(()=>{standingsWorkerDisabled=true;stopCalculationWorker(Error('后台计算超时'))},30000);
+          return;
+        }
+        active.pending.delete(message.id);
+        if(message.error)pending.reject(Error(message.error));else pending.resolve(message.value);
+      };
+      worker.onerror=event=>{event.preventDefault();standingsWorkerDisabled=true;stopCalculationWorker(Error('后台计算不可用'))};
+      worker.postMessage({kind:'load',data,history});
+    }catch(error){standingsWorkerDisabled=true;stopCalculationWorker(error);return Promise.resolve(null)}
+  }
+  const active=standingsWorker,id=++calculationId;
+  return new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{standingsWorkerDisabled=true;stopCalculationWorker(Error('后台计算未响应'))},2000);
+    active.pending.set(id,{resolve,reject,timer});
+    try{active.worker.postMessage({...task,id})}catch(error){standingsWorkerDisabled=true;stopCalculationWorker(error)}
+  });
+}
+async function computeStandingsInWorker(data,history,submissions,session,elapsed,view){
+  const epoch=pageEpoch,navigation=pageLoadVersion;
+  const snapshot=await calculateInWorker(data,history,{kind:'standings',submissions,session,elapsed,view});
+  if(snapshot?.packedRows){
+    snapshot.result.ordered=await unpackStandingsRows(snapshot.result.ordered,data,session,()=>epoch===pageEpoch&&navigation===pageLoadVersion&&pageIsVisible());
+    delete snapshot.packedRows;
+  }
+  return snapshot;
+}
+async function prepareContestView(raw,path,scenario){
+  const epoch=pageEpoch,stillNeeded=()=>epoch===pageEpoch&&pageIsVisible();
+  let prepared;
+  try{prepared=await calculateInWorker(raw,null,{kind:'prepare',path,scenario})}
+  catch(error){if(error.name==='AbortError')throw error}
+  if(prepared){
+    // Transfer numeric columns; constructing tens of thousands of objects in
+    // one structured-clone callback can stall a low-powered viewer as well.
+    prepared.data.runs=await unpackRunColumns(prepared.data.runs,stillNeeded);
+    prepared.history=prepared.history?await unpackRunColumns(prepared.history,stillNeeded):prepared.data.runs;
+    if(!stillNeeded())throw pageInterrupted();
+    if(standingsWorker?.data===raw){standingsWorker.data=prepared.data;standingsWorker.history=prepared.history}
+    return prepared;
+  }
+  if(!stillNeeded())throw pageInterrupted();
+  const data=normalize(raw,path);
+  if(scenario!=='adjusted')return{data,history:data.runs};
+  const steps=adjustedRunSteps(data);let step,sliceStart=steadyNow();
+  do{
+    if(!stillNeeded())throw pageInterrupted();
+    step=steps.next();
+    if(!step.done&&steadyNow()-sliceStart>=4){await yieldPageTask();sliceStart=steadyNow()}
+  }while(!step.done);
+  return{data,history:step.value};
 }
 
 function problemOrder(row,data,visible){
@@ -631,12 +818,19 @@ function renderAnalysisCohortChart(analysis,data){
   draw();select.onchange=()=>{analysisCohortSolved=select.value===''?null:Number(select.value);analysisRankWindow=null;draw()};
 }
 
-function renderAnalysis(data,session){
+async function renderAnalysis(data,session,stillNeeded=()=>true){
   const submissionKey=state.submissions.map(item=>`${item.id}:${item.problem}:${item.status}:${item.contest_time_seconds??item.submitted_at_ms}`).join('|');
   const key=`${session.session_id}:${session.mode}:${session.own_name}:${session.start_at_ms}:${session.revealed_at_ms}:${submissionKey}`;
   const sessionChanged=analysisCache?.sessionId!==session.session_id;
   if(analysisCache?.key===key&&analysisCache.data===data&&analysisCache.history===state.history&&analysisCache.rendered)return;
-  if(!analysisCache||analysisCache.key!==key||analysisCache.data!==data||analysisCache.history!==state.history){analysisCache={key,sessionId:session.session_id,data,history:state.history,value:buildContestAnalysis(data,state.history,state.submissions,session)};analysisChartRange=null;analysisRankWindow=null;if(sessionChanged)analysisCohortSolved=null}
+  if(!analysisCache||analysisCache.key!==key||analysisCache.data!==data||analysisCache.history!==state.history){
+    let value;
+    try{value=await calculateInWorker(data,state.history,{kind:'analysis',submissions:state.submissions,session})}
+    catch(error){if(error.name==='AbortError')return}
+    if(!stillNeeded())return;
+    value=value||buildContestAnalysis(data,state.history,state.submissions,session);
+    analysisCache={key,sessionId:session.session_id,data,history:state.history,value};analysisChartRange=null;analysisRankWindow=null;if(sessionChanged)analysisCohortSolved=null;
+  }
   const analysis=analysisCache.value,own=analysis.own;
   $('analysisFinalScore').innerHTML=`<strong>本队最终第 ${analysis.finalRank} 名</strong><span>${own.solved} 题 · ${formatPenalty(own.penalty)} 罚时</span>`;
   renderAnalysisCohortChart(analysis,data);
@@ -817,6 +1011,17 @@ function patchHtml(element,html){
   if(element.__xcpcHtml===html)return;
   element.innerHTML=html;element.__xcpcHtml=html;
 }
+function configureScoreboardColumns(data){
+  const table=$('scoreboard');if(table.__xcpcProblemCount===data.problems.length)return;
+  // A max-content table has no definite width, so browsers can ignore fixed
+  // layout and repeatedly measure every cell when restoring a large board.
+  const widths=[52,286,50,62,...data.problems.map(()=>69)];
+  const columns=table.querySelector('colgroup')||document.createElement('colgroup');
+  columns.innerHTML=widths.map(width=>`<col style="width:${width}px">`).join('');
+  if(!columns.parentNode)table.prepend(columns);
+  table.style.width=`${Math.max(1040,widths.reduce((sum,width)=>sum+width,0))}px`;
+  table.__xcpcProblemCount=data.problems.length;
+}
 
 function scoreboardRowSignature(row,problems,result,session){
   const cells=problems.map(problem=>{
@@ -852,19 +1057,21 @@ function virtualSpacer(kind,height,colspan){
   return node;
 }
 
-function patchScoreboardRows(rows,data,result,session,virtualOnly=false){
+async function patchScoreboardRows(rows,data,result,session,virtualOnly=false){
+  const generation=++scoreboardPaintGeneration;
+  const stillNeeded=()=>generation===scoreboardPaintGeneration&&pageIsVisible()&&!resumeNeeded&&!resumeRefresh&&state.screen==='match'&&state.view==='scoreboard'&&state.data===data&&state.session?.session_id===session.session_id;
   const tbody=$('tbody'),identity=session.session_id||`${session.path}:${session.created_at_ms}`;
   if(identity!==scoreboardIdentity){scoreboardIdentity=identity;scoreboardRows.clear();tbody.replaceChildren();virtualTopSpacer=null;virtualBottomSpacer=null}
   if(!rows.length){
     virtualBoardState=null;tbody.dataset.totalRows='0';
     patchHtml(tbody,`<tr><td class="empty" colspan="${data.problems.length+4}">没有匹配的队伍</td></tr>`);
-    return;
+    return true;
   }
   const virtual=rows.length>=scoreboardVirtualLimit(data);
   if(virtual&&!virtualOnly)virtualBoardState={rows,data,result,session,tableTop:tbody.getBoundingClientRect().top+window.scrollY,rangeKey:''};
   if(!virtual)virtualBoardState=null;
   tbody.dataset.totalRows=String(rows.length);
-  let shownRows=rows,topHeight=0,bottomHeight=0;
+  let shownRows=rows,topHeight=0,bottomHeight=0,paintedRange='';
   if(virtual&&typeof window!=='undefined'){
     const rowHeight=56,overscan=6,batchSize=12,tbodyTop=virtualBoardState?.tableTop??(tbody.getBoundingClientRect().top+window.scrollY);
     const relativeTop=Math.max(0,window.scrollY-tbodyTop);
@@ -872,40 +1079,54 @@ function patchScoreboardRows(rows,data,result,session,virtualOnly=false){
     const start=Math.min(Math.floor(Math.max(0,firstVisible-overscan)/batchSize)*batchSize,Math.max(0,rows.length-visibleCount-overscan));
     const end=Math.min(rows.length,start+visibleCount+overscan*2+batchSize);
     const rangeKey=`${start}:${end}`;
-    if(virtualOnly&&virtualBoardState?.rangeKey===rangeKey)return;
-    if(virtualBoardState)virtualBoardState.rangeKey=rangeKey;
+    if(virtualOnly&&virtualBoardState?.rangeKey===rangeKey)return true;
+    if(virtualBoardState)virtualBoardState.rangeKey='';paintedRange=rangeKey;
     shownRows=rows.slice(start,end);topHeight=start*rowHeight;bottomHeight=(rows.length-end)*rowHeight;
   }
   tbody.__xcpcHtml=null;
-  const desired=[];
-  if(topHeight)desired.push(virtualSpacer('top',topHeight,data.problems.length+4));
-  for(const row of shownRows){
-    desired.push(prepareScoreboardRow(row,data,result,session));
-  }
-  if(bottomHeight)desired.push(virtualSpacer('bottom',bottomHeight,data.problems.length+4));
-  const keep=new Set(desired);let cursor=tbody.firstElementChild;
-  for(const node of desired){
-    if(node===cursor)cursor=cursor.nextElementSibling;
-    else tbody.insertBefore(node,cursor);
-  }
-  for(const node of [...tbody.children])if(!keep.has(node))node.remove();
-  if(data.teams.length>=scoreboardVirtualLimit(data)&&scoreboardRows.size>96){
+  const desired=[];let cursor=tbody.firstElementChild;
+  const trimCache=()=>{
+    if(data.teams.length<scoreboardVirtualLimit(data)||scoreboardRows.size<=96)return;
     const visibleIds=new Set(shownRows.map(row=>row.id));
     for(const id of scoreboardRows.keys()){
       if(scoreboardRows.size<=96)break;
       if(!visibleIds.has(id))scoreboardRows.delete(id);
     }
+  };
+  const insert=node=>{
+    desired.push(node);
+    if(node===cursor)cursor=cursor.nextElementSibling;
+    else tbody.insertBefore(node,cursor);
+  };
+  if(topHeight)insert(virtualSpacer('top',topHeight,data.problems.length+4));
+  for(let index=0;index<shownRows.length;index++){
+    if(!stillNeeded())return false;
+    insert(prepareScoreboardRow(shownRows[index],data,result,session));
+    if(virtual&&(index+1)%6===0){
+      trimCache();
+      // Let the browser lay out a few rows per frame. Measuring the complete
+      // restored table in one task can still freeze a low-powered viewer.
+      if(!virtualOnly)await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    }
   }
+  if(!stillNeeded())return false;
+  if(bottomHeight)insert(virtualSpacer('bottom',bottomHeight,data.problems.length+4));
+  const keep=new Set(desired);
+  for(const node of [...tbody.children])if(!keep.has(node))node.remove();
+  trimCache();
+  if(virtual&&virtualBoardState?.rows===rows)virtualBoardState.rangeKey=paintedRange;
+  return true;
 }
 
 function requestScoreboardViewport(){
-  if(!virtualBoardState||scoreboardViewportFrame||!pageIsVisible()||state.screen!=='match'||state.view!=='scoreboard')return;
+  if(!virtualBoardState||scoreboardViewportFrame||!pageIsVisible()||resumeNeeded||resumeRefresh||state.screen!=='match'||state.view!=='scoreboard')return;
   scoreboardViewportFrame=requestAnimationFrame(()=>{
     scoreboardViewportFrame=0;
-    if(!pageIsVisible()||state.screen!=='match'||state.view!=='scoreboard')return;
+    if(!pageIsVisible()||resumeNeeded||resumeRefresh||state.screen!=='match'||state.view!=='scoreboard')return;
+    if(responsiveRender){responsiveRender.viewport=true;return}
     const board=virtualBoardState;
     if(board&&board.data===state.data&&board.session.session_id===state.session?.session_id){
-      patchScoreboardRows(board.rows,board.data,board.result,board.session,true);
+      void patchScoreboardRows(board.rows,board.data,board.result,board.session,true);
     }
   });
 }
@@ -916,7 +1137,7 @@ function syncScoreboardHeadingScroll(){
 }
 
 function syncScoreboardHeading(){
-  if(!pageIsVisible()||state.screen!=='match'||state.view!=='scoreboard')return;
+  if(!pageIsVisible()||resumeNeeded||resumeRefresh||state.screen!=='match'||state.view!=='scoreboard')return;
   const source=$('thead');
   if(!source.rows.length||!source.offsetWidth)return;
 
@@ -950,8 +1171,8 @@ function syncScoreboardHeading(){
 }
 
 function requestRender(){
-  if(!pageIsVisible()||renderFrame||resumeTimer||resumeRefresh)return;
-  renderFrame=requestAnimationFrame(()=>{renderFrame=0;if(!resumeTimer&&!resumeRefresh)render()});
+  if(!pageIsVisible()||renderFrame||resumeNeeded||resumeTimer||resumeRefresh)return;
+  renderFrame=requestAnimationFrame(()=>{renderFrame=0;if(!resumeNeeded&&!resumeTimer&&!resumeRefresh)render()});
 }
 
 function renderMatchMetadata(data,session){
@@ -968,23 +1189,24 @@ function renderMatchMetadata(data,session){
 
 function render(){
   if(responsiveRender){responsiveRender.again=true;return responsiveRender.promise}
-  const job={again:false,promise:null};responsiveRender=job;
+  const job={again:false,viewport:false,promise:null};responsiveRender=job;
   job.promise=renderCurrent().catch(error=>{
     if(state.screen==='match')$('contestPhase').textContent='榜单暂未更新：'+error.message;
   }).finally(()=>{
     if(responsiveRender===job)responsiveRender=null;
+    if(job.viewport)requestScoreboardViewport();
     if(job.again)requestRender();
   });
   return job.promise;
 }
 async function renderCurrent(){
-  if(!pageIsVisible())return;
+  if(!pageIsVisible()||resumeNeeded||resumeRefresh)return;
   $('submitBtn')?.classList.toggle('hidden',!maySubmit());
   updateSubmitAvailability();
   $('homeNav').classList.toggle('hidden',!mayView('home'));
   const analysisAvailable=mayView('analysis')&&Boolean(state.session?.revealed_at_ms);
   $('analysisNav').classList.toggle('hidden',!analysisAvailable);
-  if(state.view==='home'&&!mayView('home')||state.view==='analysis'&&!analysisAvailable)switchMatchView('scoreboard');
+  if(state.view==='home'&&!mayView('home')||state.view==='analysis'&&!analysisAvailable)switchMatchView('scoreboard',true);
   syncSubmissionDialogs();
   if(state.screen!=='match'||!state.data||!state.session)return;
   const quietFor=scrollQuietUntil-performance.now();
@@ -994,21 +1216,21 @@ async function renderCurrent(){
   }
   if(deferredRenderTimer){clearTimeout(deferredRenderTimer);deferredRenderTimer=0}
   const data=state.data,session=state.session,elapsed=effectiveElapsed();
+  const history=state.history,submissions=state.submissions,view=state.view,epoch=pageEpoch;
+  const stillNeeded=()=>pageIsVisible()&&!resumeNeeded&&!resumeRefresh&&epoch===pageEpoch&&state.screen==='match'&&state.data===data&&state.history===history&&state.session===session&&state.submissions===submissions&&state.view===view;
   renderMatchMetadata(data,session);
   if(state.view!=='scoreboard')lastStandingsView=null;
   if(state.view==='analysis'){
-    renderAnalysis(data,session);
+    await renderAnalysis(data,session,stillNeeded);
     lastBoardRenderAt=performance.now();
     return;
   }
-  const history=state.history,submissions=state.submissions,view=state.view;
-  const stillNeeded=()=>pageIsVisible()&&state.screen==='match'&&state.data===data&&state.history===history&&state.session===session&&state.submissions===submissions&&state.view===view;
-  const snapshot=largeScoreboard()?await responsiveStandings(data,history,submissions,session,elapsed,stillNeeded):liveStandings(data,history,submissions,session,elapsed);
+  const snapshot=largeScoreboard()?await responsiveStandings(data,history,submissions,session,elapsed,stillNeeded,view):liveStandings(data,history,submissions,session,elapsed);
   if(!snapshot||!stillNeeded())return;
   const {result,ownLive,revision}=snapshot;
   const ownRow=ownLive||result.ordered.find(row=>row.id===ownId);
   if(state.view==='home'){
-    renderHome(data,session,result,ownRow?`*(${projectedOfficialRank(result.ordered,ownRow)})`:'*',ownRow);
+    renderHome(data,session,result,ownRow?`*(${snapshot.rank??projectedOfficialRank(result.ordered,ownRow)})`:'*',ownRow);
     lastBoardRenderAt=performance.now();
     return;
   }
@@ -1020,6 +1242,7 @@ async function renderCurrent(){
   const headings=session.mode==='ccpc'&&result.time<result.freeze?[...visibleProblems,...Array(data.problems.length-visibleProblems.length).fill(null)]:data.problems;
   const headerHtml=`<tr><th class="rank">RANK</th><th class="team">TEAM</th><th class="score" colspan="2">SCORE</th>${headings.map(p=>`<th class="problem"><span class="${p?'':'unknown'}"${problemBadgeStyle(p)}>${escapeHtml(p?.label||'?')}</span></th>`).join('')}</tr>`;
   const headingChanged=$('thead').__xcpcHtml!==headerHtml;
+  configureScoreboardColumns(data);
   patchHtml($('thead'),headerHtml);
   const matchesFilter=row=>{
     if(group==='own'&&row.id!==ownId)return false;
@@ -1027,7 +1250,7 @@ async function renderCurrent(){
     return !filter||(row.name+' '+row.organization).toLowerCase().includes(filter);
   };
   const filtered=displayRows.filter(matchesFilter),filteredPublic=ownLive?result.ordered.filter(matchesFilter):filtered;
-  patchScoreboardRows(filtered,data,result,session);
+  if(!await patchScoreboardRows(filtered,data,result,session)||!stillNeeded())return;
   const totalSolved=filteredPublic.reduce((sum,row)=>sum+row.solved,0);
   patchHtml($('statsFoot'),`<tr class="stats-row"><th scope="row" colspan="2">SUMMARY</th><td class="solved" title="总通过题数">${totalSolved}</td><td class="penalty"></td>${headings.map(p=>{
     if(!p)return'<td class="stats-hidden"></td>';
@@ -1058,7 +1281,9 @@ function tickClock(){
 }
 function scheduleClockTick(){
   if(clockTickTimer)clearTimeout(clockTickTimer);clockTickTimer=0;
-  if(!pageIsVisible())return;
+  if(!pageIsVisible()||resumeNeeded)return;
+  if(pageHasSleepGap()){resumePageState(true);return}
+  lastPageActivityAt=steadyNow();lastPageActivityWallAt=Date.now();
   tickClock();
   let delay=250;
   if(state.session&&!state.archiveId){
@@ -1217,8 +1442,9 @@ async function refreshLanInfo(includeSettings=false){
     if(includeSettings)renderLanSettings(host.lan_settings);
   }catch(error){patchHtml($('lanInfo'),'无法读取主机地址：'+escapeHtml(error.message))}
 }
-async function refreshSession(){
-  const response=await readSession();state.canManage=response.can_manage;state.session=response.session;
+async function refreshSession(stillCurrent=()=>true){
+  const response=await readSession();if(!stillCurrent())return response.session;
+  state.canManage=response.can_manage;state.session=response.session;
   if(!response.can_manage)return response.session;
   $('hostBadge').textContent=response.can_manage?'主机控制台':'队友只读模式';
   for(const id of ['launchBtn','catalogRefresh'])$(id).disabled=!response.can_manage;
@@ -1353,7 +1579,7 @@ function autoReadQojLanguages(){
   if(current&&bridge&&!qojLanguageRead.pending&&state.qojLanguageInfo?.url!==current.url.href&&qojLanguageRead.attempts<3&&performance.now()>=qojLanguageRead.retryAt)readQojLanguages();
 }
 async function refreshQojContestInfo(){
-  if(!state.canManage)return;
+  if(!state.canManage||!['setup','waiting'].includes(state.screen))return;
   try{state.qojContestInfo=(await api('/api/qoj-contest-info')).contest;renderQojContestInfo()}catch{renderQojContestInfo()}
 }
 function renderStartMethod(){
@@ -1374,17 +1600,35 @@ function renderScenarioExplanation(){
     :'其他队伍完全按照所选数据的原始逐次提交记录重放，不调整开题或通过时间。';
 }
 async function refreshVpObservation(){
-  if(!state.canManage)return;
+  if(!state.canManage||!['setup','waiting'].includes(state.screen))return;
   try{state.qojObservation=(await api('/api/qoj-vp-observation')).observation;renderVpObservation();if(waitingSince)tryWaitingLaunch()}
   catch(error){$('qojObservation').textContent='读取 VP 识别结果失败：'+error.message}
 }
-async function enterMatch(knownSession=null){
-  const session=knownSession||await refreshSession();if(!session)throw Error('当前没有已启动的比赛');
-  if(session.start_at_ms>serverNow()){state.session=session;enterScheduledWaiting(session);return}
-  const [raw,submissions]=await Promise.all([api('/api/contest?path='+encodeURIComponent(session.path)),matchSubmissions(session.session_id)]);
-  const data=normalize(raw,session.path),history=session.scenario==='adjusted'?adjustedRuns(data):data.runs;
-  const syncHealth=state.canManage?(await api('/api/submission-sync-status')).sync:null;
-  const debug=state.canManage?await api('/api/debug-time'):{enabled:false,elapsed_seconds:null};
+let pendingContestView=null;
+async function loadContestView(path,scenario){
+  if(loadedContest?.path===path&&loadedContest.scenario===scenario)return loadedContest;
+  if(pendingContestView?.path===path&&pendingContestView.scenario===scenario&&pendingContestView.epoch===pageEpoch)return pendingContestView.promise;
+  const request={path,scenario,epoch:pageEpoch};
+  request.promise=(async()=>{
+    const raw=await api('/api/contest?path='+encodeURIComponent(path));
+    const {data,history}=await prepareContestView(raw,path,scenario);
+    if(request.epoch!==pageEpoch)throw pageInterrupted();
+    loadedContest={path,scenario,data,history};return loadedContest;
+  })().finally(()=>{if(pendingContestView===request)pendingContestView=null});
+  pendingContestView=request;return request.promise;
+}
+async function enterMatch(knownSession=null,view=defaultMatchView(),replace=false){
+  const load=++pageLoadVersion,epoch=pageEpoch;
+  const session=knownSession||(await readSession()).session;if(!session)throw Error('当前没有已启动的比赛');
+  if(load!==pageLoadVersion)return;
+  if(session.start_at_ms>serverNow()){state.session=session;state.view=view==='home'&&mayView('home')?'home':'scoreboard';enterScheduledWaiting(session);return}
+  const [{data,history},submissions,healthResponse,debug]=await Promise.all([
+    loadContestView(session.path,session.scenario),matchSubmissions(session.session_id),
+    state.canManage?api('/api/submission-sync-status').catch(()=>({sync:null})):Promise.resolve({sync:null}),
+    state.canManage?api('/api/debug-time').catch(()=>({enabled:false,elapsed_seconds:null})):Promise.resolve({enabled:false,elapsed_seconds:null}),
+  ]);
+  const syncHealth=healthResponse.sync;
+  if(load!==pageLoadVersion||epoch!==pageEpoch)return;
   Object.assign(state,{archiveId:null,session,data,history,submissions,syncHealth,syncReadError:'',debug});
   state.screen='match';state.view='scoreboard';analysisCache=null;waitingSince=0;waitingStarting=false;$('setup').classList.add('hidden');$('qojWait').classList.add('hidden');$('home').classList.add('hidden');$('analysis').classList.add('hidden');$('match').classList.remove('hidden');$('matchNav').classList.remove('hidden');$('homeNav').classList.toggle('hidden',!state.canManage);$('analysisNav').classList.add('hidden');$('homeNav').classList.remove('active');$('analysisNav').classList.remove('active');$('scoreboardNav').classList.add('active');$('backBtn').classList.toggle('hidden',!state.canManage);
   renderFilterCategories();
@@ -1392,20 +1636,23 @@ async function enterMatch(knownSession=null){
   $('timeSlider').max=String(state.data.duration);
   $('backBtn').textContent='比赛设置';$('topContest').textContent=session.name;$('contestTitle').textContent=session.name;
   $('modeLabel').textContent=matchModeLabel(session);
-  switchMatchView('scoreboard');renderTimeControls();tickClock();requestRender();
+  switchMatchView(allowedMatchView(view),replace);renderTimeControls();tickClock();requestRender();
 }
 
-async function enterHistory(ident){
+async function enterHistory(ident,view='scoreboard',replace=false){
+  const load=++pageLoadVersion,epoch=pageEpoch;
   const entry=await api('/api/history?id='+encodeURIComponent(ident));
   const session={...entry.session,archived_elapsed_seconds:Number(entry.elapsed_seconds||0)};
+  const {data,history}=await loadContestView(session.path,session.scenario);
+  if(load!==pageLoadVersion||epoch!==pageEpoch)return;
   state.archiveId=ident;state.session=session;
-  state.data=normalize(await api('/api/contest?path='+encodeURIComponent(session.path)),session.path);
-  state.history=session.scenario==='adjusted'?adjustedRuns(state.data):state.data.runs;
+  state.data=data;
+  state.history=history;
   state.submissions=entry.submissions||[];state.syncHealth=null;state.syncReadError='';state.debug={enabled:false,elapsed_seconds:null};
   state.screen='match';state.view='scoreboard';analysisCache=null;waitingSince=0;waitingStarting=false;
   $('setup').classList.add('hidden');$('qojWait').classList.add('hidden');$('home').classList.add('hidden');$('analysis').classList.add('hidden');$('match').classList.remove('hidden');$('matchNav').classList.remove('hidden');$('analysisNav').classList.add('hidden');$('homeNav').classList.remove('active');$('analysisNav').classList.remove('active');$('scoreboardNav').classList.add('active');$('backBtn').classList.remove('hidden');
   renderFilterCategories();$('timeControls').classList.add('hidden');$('topContest').textContent=session.name;$('contestTitle').textContent=session.name;$('backBtn').textContent='返回比赛管理';
-  $('modeLabel').textContent=matchModeLabel(session);switchMatchView('scoreboard');tickClock();render();
+  $('modeLabel').textContent=matchModeLabel(session);switchMatchView(allowedMatchView(view),replace);tickClock();render();
 }
 
 function renderFilterCategories(){
@@ -1423,17 +1670,17 @@ function renderFilterCategories(){
 
 async function refreshMatchSession(){
   if(state.screen!=='match'||state.archiveId||matchSessionLoading)return;
-  matchSessionLoading=true;
+  const epoch=pageEpoch;matchSessionLoading=true;
   const requestedSession=state.session?.session_id;
   try{
     const stillCurrent=()=>pageIsVisible()&&state.screen==='match'&&!state.archiveId&&state.session?.session_id===requestedSession;
     const response=await readSession(state.canManage?null:requestedSession),next=response.session;
     if(!stillCurrent())return;
-    if(!next){state.session=null;if(state.canManage)await enterHostSetup();else enterViewerWaiting();return}
+    if(!next){state.session=null;if(state.canManage)await enterHostSetup(true);else enterViewerWaiting();return}
     const currentKey=state.session?.session_id||`${state.session?.path||''}:${state.session?.created_at_ms||''}`;
     const nextKey=next.session_id||`${next.path||''}:${next.created_at_ms||''}`;
     if(nextKey!==currentKey){
-      await enterMatch(next);
+      await enterMatch(next,defaultMatchView(),true);
       return;
     }
     let rowsChanged=false;
@@ -1447,11 +1694,11 @@ async function refreshMatchSession(){
     }
     if(rowsChanged||JSON.stringify(next)!==JSON.stringify(state.session)||response.permissionsChanged){state.session=next;requestRender();tickClock()}
   }catch(error){
-    if(pageIsVisible()&&!state.canManage&&state.screen==='match'&&!state.archiveId&&state.session?.session_id===requestedSession){
+    if(error.name!=='AbortError'&&pageIsVisible()&&!state.canManage&&state.screen==='match'&&!state.archiveId&&state.session?.session_id===requestedSession){
       const disconnected='与主机的连接暂时中断，正在自动重试…';
       if(state.syncReadError!==disconnected){state.syncReadError=disconnected;requestRender()}
     }
-  }finally{matchSessionLoading=false}
+  }finally{if(epoch===pageEpoch)matchSessionLoading=false}
 }
 
 function formatSeconds(seconds){const s=Math.max(0,Math.floor(seconds));return`${String(Math.floor(s/3600)).padStart(2,'0')}:${String(Math.floor(s/60)%60).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`}
@@ -1488,6 +1735,10 @@ async function refreshDebugTime(){
   try{const next=await api('/api/debug-time');if(JSON.stringify(next)!==JSON.stringify(state.debug)){state.debug=next;renderTimeControls();tickClock();requestRender()}}catch{}
 }
 
+const calculationFunctions={statusType,contestMinute,compareRuns,sortRuns,compareScores,compareRows,submissionContestTime,isLocalSendAttempt,
+  ownRuns,addAcceptedPenalty,mergeRuns,replayScores,compute,medalGroupForTeam,projectedOfficialRank,
+  median,quantile,medalGroups,medalCutoffs,problemAwardTiers,scoreBetter,buildRankTrajectory,buildContestAnalysis,
+  nameOf,hash,normalize,resolveMedals,adjustedRunSteps,adjustedRuns,packRunColumns,packStandingsRows};
 $('catalogSearch').oninput=renderCatalog;
 $('contestImportFiles').onchange=()=>{contestImportUi.payload=null;contestImportUi.preview=null;$('contestImportPreview').classList.add('hidden');$('contestImportStatus').textContent='';renderContestImport();if($('contestImportFiles').files.length)void checkContestImport()};
 $('contestImportCheck').onclick=checkContestImport;
@@ -1516,7 +1767,14 @@ $('catalogList').onclick=async event=>{
       await refreshContests();
     }
     $('contestSelect').value=path;updateSource();renderVpObservation();
-  }catch(error){$('setupError').textContent='下载比赛失败：'+error.message;renderCatalog()}
+  }catch(error){
+    const message='下载比赛失败：'+error.message;$('setupError').textContent=message;renderCatalog();
+    const failed=[...$('catalogList').querySelectorAll('button[data-contest-path]')].find(item=>item.dataset.contestPath===path);
+    if(failed){
+      const notice=document.createElement('small');notice.className='error';notice.setAttribute('role','alert');notice.textContent=message;
+      failed.closest('.catalog-item').querySelector('.catalog-item-main').append(notice);failed.textContent='重试下载';
+    }
+  }
 };
 $('historyList').onclick=async event=>{
   const activate=event.target.closest('button[data-history-activate]');
@@ -1546,7 +1804,7 @@ async function beginSession(startAt,qojSubmissionClockOffsetMs=0,timingSource='q
   if(!Number.isFinite(startAt))throw Error('请确认 QOJ 实际开始时间');
   renderScenarioExplanation();
   if(state.qojLanguageInfo?.url!==qojSetupUrl()?.url.href)await readQojLanguages();
-  await post('/api/session/start',{path:$('contestSelect').value,qoj_url:$('qojUrl').value.trim(),own_name:$('ownName').value.trim(),mode:document.querySelector('input[name=mode]:checked').value,scenario:document.querySelector('input[name=scenario]:checked').value,start_at_ms:Math.round(startAt),qoj_submission_clock_offset_ms:Math.round(qojSubmissionClockOffsetMs),timing_source:timingSource,ignore_previous_submissions:$('ignorePreviousSubmissions').checked,language_defaults:setupLanguageDefaults()});
+  await post('/api/session/start',{path:$('contestSelect').value,qoj_url:$('qojUrl').value.trim(),own_name:$('ownName').value.trim(),mode:document.querySelector('input[name=mode]:checked').value,scenario:document.querySelector('input[name=scenario]:checked').value,start_at_ms:Math.round(startAt),qoj_submission_clock_offset_ms:Math.round(qojSubmissionClockOffsetMs),timing_source:timingSource,ignore_previous_submissions:$('ignorePreviousSubmissions').checked,cli_submit_enabled:$('cliSubmitEnabled').checked,language_defaults:setupLanguageDefaults()});
   await enterMatch();
 }
 async function startFromObservation(observation){
@@ -1576,6 +1834,7 @@ function enterScheduledWaiting(session){
   document.querySelector('.wait-card').classList.add('scheduled');$('waitSpinner').classList.add('hidden');$('waitEyebrow').textContent='预定开赛';$('qojWaitTitle').textContent='距离比赛开始';$('scheduledCountdown').classList.remove('hidden');
   $('qojWaitContest').textContent=session.name;$('qojWaitStatus').textContent=`预定开始时间：北京时间 ${formatBeijing(session.start_at_ms)}。到时将自动进入榜单。`;
   $('qojWaitOpen').classList.add('hidden');$('qojWaitCancel').classList.toggle('hidden',!state.canManage);$('qojWaitCancel').textContent='返回设置';$('qojWaitError').textContent='';$('topContest').textContent=session.name;
+  syncPageAddress(true);
   tickScheduledWaiting();
 }
 function enterViewerWaiting(){
@@ -1585,50 +1844,59 @@ function enterViewerWaiting(){
   document.querySelector('.wait-card').classList.remove('scheduled');$('waitSpinner').classList.remove('hidden');$('waitEyebrow').textContent='局域网只读榜单';$('qojWaitTitle').textContent='等待主机启动比赛';$('scheduledCountdown').classList.add('hidden');
   $('qojWaitContest').textContent='主机启动比赛后，这里会自动进入榜单。';$('qojWaitStatus').textContent='无需安装扩展，也无需在这台设备上启动服务。';
   $('qojWaitOpen').classList.add('hidden');$('qojWaitCancel').classList.add('hidden');$('qojWaitError').textContent='';$('topContest').textContent='等待比赛';$('topClock').textContent='尚未开始';
+  syncPageAddress(true);
 }
-async function enterHostSetup(){
+async function enterHostSetup(replace=false){
+  const load=++pageLoadVersion;
   state.archiveId=null;state.screen='setup';state.view='scoreboard';waitingSince=0;waitingStarting=false;
   syncSubmissionDialogs();
   $('qojWait').classList.add('hidden');$('match').classList.add('hidden');$('home').classList.add('hidden');$('analysis').classList.add('hidden');$('setup').classList.remove('hidden');$('matchNav').classList.add('hidden');$('backBtn').classList.add('hidden');$('qojWaitError').textContent='';$('topContest').textContent='XCPC VP';$('topClock').textContent='尚未开始';
-  await refreshSession();
+  syncPageAddress(replace);
+  document.documentElement.classList.remove('page-loading');
+  await refreshSession(()=>load===pageLoadVersion);
+  if(load!==pageLoadVersion)return;
+  const reads=await Promise.allSettled([refreshContests(),refreshQojContestInfo(),refreshCatalog()]);
+  if(load!==pageLoadVersion)return;
+  const failed=reads.find(read=>read.status==='rejected');
+  if(failed){state.catalogError='目录暂时不可用，可选择已下载比赛：'+failed.reason.message;renderCatalog()}
 }
 async function refreshViewerWaiting(){
   if(state.screen!=='viewer-wait')return;
   try{
     const session=await refreshSession();
     $('qojWaitError').textContent='';
-    if(session)await enterMatch(session);
+    if(session)await enterMatch(session,defaultMatchView(),true);
   }catch(error){$('qojWaitError').textContent='暂时无法连接主机，正在自动重试…'}
 }
 async function refreshScheduledSession(){
   if(state.screen!=='scheduled'||scheduledSessionLoading)return;
-  scheduledSessionLoading=true;
+  const epoch=pageEpoch;scheduledSessionLoading=true;
   try{
     const response=await readSession(),next=response.session;
     state.canManage=response.can_manage;
     if(!next){
       state.session=null;
       if(!state.canManage){enterViewerWaiting();return}
-      await enterHostSetup();return;
+      await enterHostSetup(true);return;
     }
     const currentKey=state.session?.session_id||`${state.session?.path||''}:${state.session?.created_at_ms||''}`;
     const nextKey=next.session_id||`${next.path||''}:${next.created_at_ms||''}`;
-    if(nextKey!==currentKey){await enterMatch(next);return}
+    if(nextKey!==currentKey){await enterMatch(next,defaultMatchView(),true);return}
     if(JSON.stringify(next)!==JSON.stringify(state.session)){state.session=next;enterScheduledWaiting(next);return}
     if(next.start_at_ms<=serverNow())await tickScheduledWaiting();
     $('qojWaitError').textContent='';
   }catch(error){$('qojWaitError').textContent='与主机连接暂时中断，正在自动重试…'}
-  finally{scheduledSessionLoading=false}
+  finally{if(epoch===pageEpoch)scheduledSessionLoading=false}
 }
 async function refreshPassiveSession(){
   if(!state.canManage||!['setup','waiting'].includes(state.screen)||passiveSessionLoading)return;
-  passiveSessionLoading=true;
+  const epoch=pageEpoch;passiveSessionLoading=true;
   try{
     const response=await readSession(),next=response.session;
     if(state.screen==='waiting'&&next){state.session=next;await enterMatch();return}
-    if(state.screen==='setup'&&JSON.stringify(next)!==JSON.stringify(state.session)){state.session=next;await refreshSession()}
+    if(state.screen==='setup'&&JSON.stringify(next)!==JSON.stringify(state.session)){state.session=next;await refreshSession(()=>state.screen==='setup')}
   }catch{}
-  finally{passiveSessionLoading=false}
+  finally{if(epoch===pageEpoch)passiveSessionLoading=false}
 }
 async function tickScheduledWaiting(){
   if(state.screen!=='scheduled'||!state.session)return;
@@ -1638,7 +1906,7 @@ async function tickScheduledWaiting(){
   if(navigator.onLine===false){$('qojWaitStatus').textContent='等待恢复主机连接后进入比赛…';return}
   if(waitingStarting)return;
   waitingStarting=true;$('qojWaitStatus').textContent='比赛已经开始，正在载入榜单…';
-  try{await enterMatch()}catch(error){waitingStarting=false;$('qojWaitError').textContent='载入榜单失败：'+error.message}
+  try{await enterMatch(state.session,state.view,true)}catch(error){waitingStarting=false;$('qojWaitError').textContent='载入榜单失败：'+error.message}
 }
 async function tryWaitingLaunch(){
   if(!waitingSince||waitingStarting)return;
@@ -1661,7 +1929,7 @@ $('launchBtn').onclick=async()=>{
     enterQojWaiting();
   }catch(error){$('setupError').textContent=error.message}
 };
-$('qojWaitCancel').onclick=()=>enterHostSetup();
+$('qojWaitCancel').onclick=()=>enterHostSetup().catch(error=>$('setupError').textContent=error.message);
 $('connectBtn').onclick=()=>enterMatch().catch(error=>$('setupError').textContent=error.message);
 $('archiveBtn').onclick=async()=>{
   if(!state.session||!confirm(`归档当前比赛“${state.session.name}”？归档后局域网将等待下一场当前比赛。`))return;
@@ -2054,27 +2322,34 @@ function initializeSubmissionUI(){
 }
 initializeSubmissionUI();
 renderQojLanguageSettings();
-function switchMatchView(view){
-  state.view=view;
+function switchMatchView(view,replace=false){
+  if(state.view!==view&&standingsWorker?.pending.size)stopCalculationWorker();
+  pageLoadVersion++;
+  state.view=allowedMatchView(view);view=state.view;
   for(const [key,id] of [['home','home'],['analysis','analysis'],['scoreboard','match']]){
     $(id).classList.toggle('hidden',view!==key);$(key+'Nav').classList.toggle('active',view===key);
   }
   if(view==='scoreboard')requestScoreboardViewport();
+  syncPageAddress(replace);
 }
 async function openSharedView(view){
   if(state.screen!=='match'||!mayView(view)||view==='analysis'&&!state.session?.revealed_at_ms)return;
+  const load=++pageLoadVersion;
   try{
     if(!state.canManage){
       const current=await api('/api/'+view);
+      if(load!==pageLoadVersion)return;
       if(current.session.session_id!==state.session.session_id){await enterMatch();return}
       state.session=current.session;state.submissions=current.submissions;
     }
     switchMatchView(view);render();
-  }catch(error){switchMatchView('scoreboard');render();$('contestPhase').textContent=error.message}
+  }catch(error){if(load!==pageLoadVersion)return;switchMatchView('scoreboard',true);render();$('contestPhase').textContent=error.message}
 }
-$('homeNav').onclick=()=>openSharedView('home');
-$('scoreboardNav').onclick=()=>{if(state.screen!=='match')return;switchMatchView('scoreboard');render()};
-$('analysisNav').onclick=()=>openSharedView('analysis');
+for(const [id,view] of [['homeNav','home'],['scoreboardNav','scoreboard'],['analysisNav','analysis']])$(id).onclick=event=>{
+  if(event.ctrlKey||event.metaKey||event.shiftKey||event.altKey||event.button)return;
+  event.preventDefault();if(state.screen!=='match')return;
+  if(view==='scoreboard'){switchMatchView(view);render()}else void openSharedView(view);
+};
 function renderLanSettings(settings){
   for(const [key,id] of Object.entries({home:'lanHome',analysis:'lanAnalysis',submit:'lanSubmit'}))$(id).checked=Boolean(settings?.[key]);
   if(!$('lanHome').checked)$('lanSubmit').checked=false;
@@ -2092,7 +2367,7 @@ $('saveLanSettings').onclick=async()=>{
   }catch(error){$('lanSettingsStatus').textContent='保存失败：'+error.message}
   finally{$('saveLanSettings').disabled=false}
 };
-$('backBtn').onclick=()=>enterHostSetup();
+$('backBtn').onclick=()=>enterHostSetup().catch(error=>$('setupError').textContent=error.message);
 $('filterBtn').onclick=()=>{const opened=$('filterPanel').classList.toggle('hidden')===false;$('filterBtn').setAttribute('aria-expanded',String(opened))};
 $('search').oninput=render;
 $('groupFilter').onchange=render;
@@ -2106,26 +2381,53 @@ $('timeSlider').oninput=()=>{state.debug.elapsed_seconds=Number($('timeSlider').
 $('timeSlider').onchange=()=>setDebugTime(Number($('timeSlider').value)).catch(error=>$('timePreviewValue').textContent=error.message);
 for(const [id,delta] of [['timeBack',-600],['timeForward',600]])$(id).onclick=()=>setDebugTime(Math.max(0,Math.min(state.data.duration,effectiveElapsed()+delta))).catch(error=>$('timePreviewValue').textContent=error.message);
 $('timeLive').onclick=()=>setDebugTime(null).catch(error=>$('timePreviewValue').textContent=error.message);
-refreshSession().then(async()=>{
-  if(!state.canManage)return state.session?enterMatch(state.session):enterViewerWaiting();
-  await refreshContests();
-  await refreshQojContestInfo();
-  if(state.session&&state.session.start_at_ms>serverNow())return enterMatch();
-  return refreshCatalog();
-}).catch(error=>{
-  if(!state.canManage){enterViewerWaiting();$('qojWaitError').textContent='暂时无法载入榜单，正在自动重试…';return}
-  state.catalogError='目录暂时不可用，可选择已下载比赛：'+error.message;renderCatalog();
-});
+let restoringPageAddress=null;
+function restorePageAddress(){
+  const address=location.pathname+location.search,epoch=pageEpoch;
+  if(restoringPageAddress?.address===address&&restoringPageAddress.epoch===epoch)return restoringPageAddress.promise;
+  const request={address,epoch};
+  request.promise=restorePageAddressOnce().finally(()=>{if(restoringPageAddress===request)restoringPageAddress=null});
+  restoringPageAddress=request;return request.promise;
+}
+async function restorePageAddressOnce(){
+  const route=pageAddress(),load=++pageLoadVersion;
+  try{
+    const response=await readSession();if(load!==pageLoadVersion)return;
+    state.session=response.session;state.archiveId=null;
+    if(state.canManage&&(route.path==='/'||['/settings','/setting'].includes(route.path)))return await enterHostSetup(true);
+    if(route.archiveId&&state.canManage)return await enterHistory(route.archiveId,route.view||'scoreboard',true);
+    if(state.session)return await enterMatch(state.session,route.view||defaultMatchView(),true);
+    if(state.canManage)return await enterHostSetup(true);
+    enterViewerWaiting();
+  }catch(error){
+    if(error.name==='AbortError')return;
+    if(!state.canManage){enterViewerWaiting();$('qojWaitError').textContent='暂时无法载入榜单，正在自动重试…';return}
+    try{await enterHostSetup(true)}catch{}
+    $('setupError').textContent='载入页面失败：'+error.message;
+  }finally{document.documentElement.classList.remove('page-loading')}
+}
+void restorePageAddress();
+window.addEventListener('popstate',()=>{void restorePageAddress()});
 // Automatic page reads stop in background tabs. The QOJ extension has its own
 // synchronization and relay loops, independent of these display timers.
+const pageTimers=new Set();
 function visibleInterval(task,interval,network=true){
-  let pending=null;
-  const run=()=>{
-    if(!pageIsVisible()||network&&navigator.onLine===false)return Promise.resolve();
+  let pending=null,timer=0;
+  const run=(force=false)=>{
+    if(!pageIsVisible()||resumeNeeded&&!force||network&&navigator.onLine===false)return Promise.resolve();
+    if(!force&&pageHasSleepGap()){resumePageState(true);return Promise.resolve()}
     if(pending)return pending;
-    pending=Promise.resolve().then(task).finally(()=>{pending=null});return pending;
+    const epoch=pageEpoch,work=Promise.resolve().then(()=>{if(epoch===pageEpoch)return task()}).finally(()=>{if(pending===work)pending=null});
+    pending=work;return work;
   };
-  setInterval(()=>{void run().catch(()=>{})},interval);
+  const schedule=()=>{
+    if(timer)clearTimeout(timer);timer=0;
+    if(!pageIsVisible()||resumeNeeded)return;
+    const epoch=pageEpoch;
+    timer=setTimeout(()=>{timer=0;void run().catch(()=>{}).finally(()=>{if(epoch===pageEpoch)schedule()})},interval);
+  };
+  run.pause=()=>{if(timer)clearTimeout(timer);timer=0;pending=null};
+  run.restart=schedule;pageTimers.add(run);schedule();
   return run;
 }
 const pageTasks={
@@ -2140,7 +2442,7 @@ const pageTasks={
   scheduled:visibleInterval(refreshScheduledSession,2000),
   passive:visibleInterval(refreshPassiveSession,3000),
   lan:visibleInterval(()=>{if(state.screen==='setup')return refreshLanInfo()},20000),
-  board:visibleInterval(()=>{if(performance.now()-lastBoardRenderAt>=boardRefreshInterval())requestRender()},1000,false),
+  board:visibleInterval(()=>{if(!responsiveRender&&state.screen==='match'&&state.view!=='analysis'&&performance.now()-lastBoardRenderAt>=boardRefreshInterval())requestRender()},1000,false),
   submissions:visibleInterval(refreshSubmissionPoll,1000),
 };
 refreshQojContestInfo();renderStartMethod();renderScenarioExplanation();
@@ -2158,40 +2460,83 @@ async function refreshSubmissionPoll(){
     state.syncHealth=health;state.syncReadError='';
     if(rowsChanged)requestRender();
     else if(healthChanged)renderSyncStatus();
-  }catch(error){if(state.session?.session_id===sessionId&&!state.archiveId){state.syncReadError=error.message;renderSyncStatus()}}
+  }catch(error){if(error.name!=='AbortError'&&state.session?.session_id===sessionId&&!state.archiveId){state.syncReadError=error.message;renderSyncStatus()}}
 }
 
 function renderSyncStatus(){
-  if(!pageIsVisible()||state.screen!=='match'||!state.data||!state.session)return;
+  if(!pageIsVisible()||resumeNeeded||resumeRefresh||state.screen!=='match'||!state.data||!state.session)return;
   renderMatchMetadata(state.data,state.session);
   if(state.view==='home')renderHomeSubmissions(state.data,state.session);
 }
 
-function resumePageState(){
+function pageHasSleepGap(){return lastPageActivityAt&&steadyNow()-lastPageActivityAt>30000||lastPageActivityWallAt&&Date.now()-lastPageActivityWallAt>30000}
+function resumePageState(forceReset=false){
   if(!pageIsVisible())return;
   if(resumeTimer||resumeRefresh)return;
+  // OS sleep or browser throttling may resume without visibility/freeze events.
+  if(forceReset===true||pageHasSleepGap()){
+    suspendPageState();pageSuspended=false;stopCalculationWorker();standingsWorkerDisabled=false;
+    pageHiddenAt=0;pageHiddenWallAt=0;
+  }
+  lastPageActivityAt=steadyNow();lastPageActivityWallAt=Date.now();
+  resumeNeeded=true;
+  for(const task of pageTimers)task.pause();
   // focus, pageshow and visibilitychange commonly arrive together.
   resumeTimer=setTimeout(()=>{
     resumeTimer=0;
-    resumeRefresh=(async()=>{
+    const epoch=pageEpoch,work=(async()=>{
       if(!pageIsVisible())return;
       if(qojLanguageRead.error&&!qojLanguageRead.pending){qojLanguageRead.attempts=0;qojLanguageRead.retryAt=0}
-      await pageTasks.languages();
-      if(state.screen==='scheduled')await pageTasks.scheduled();
-      else if(state.screen==='viewer-wait')await pageTasks.waiting();
-      else if(state.screen==='match')await pageTasks.match();
-      else if(state.screen==='waiting'&&state.canManage){await pageTasks.vp();await pageTasks.passive()}
+      if(state.screen==='loading')await restorePageAddress();
+      else if(state.screen==='scheduled')await pageTasks.scheduled(true);
+      else if(state.screen==='viewer-wait')await pageTasks.waiting(true);
+      else if(state.screen==='match'&&!state.archiveId)await pageTasks.match(true);
+      else if(state.screen==='waiting'&&state.canManage){await pageTasks.vp(true);await pageTasks.passive(true)}
       else if(state.screen==='setup'){
-        void pageTasks.lan().catch(()=>{});
-        await pageTasks.passive();
+        void pageTasks.lan(true).catch(()=>{});
+        await pageTasks.passive(true);await pageTasks.languages(true);
+        if(state.catalogError)void refreshCatalog().catch(()=>{});
       }
-      if(state.screen==='match'&&state.canManage)await pageTasks.submissions();
-    })().catch(()=>{}).finally(()=>{resumeRefresh=null;scheduleClockTick();requestRender()});
+      if(state.screen==='match'&&state.canManage)await pageTasks.submissions(true);
+    })().catch(()=>{});
+    resumeRefresh=work;
+    void work.finally(()=>{
+      if(resumeRefresh!==work)return;resumeRefresh=null;
+      if(epoch!==pageEpoch||!pageIsVisible())return;
+      resumeNeeded=false;for(const task of pageTimers)task.restart();
+      scheduleClockTick();syncScoreboardHeading();requestRender();
+    });
   },80);
 }
-window.addEventListener('focus',resumePageState);
-window.addEventListener('online',resumePageState);
-window.addEventListener('pageshow',resumePageState);
+function suspendPageState(){
+  if(!pageSuspended){pageEpoch++;pageHiddenAt=steadyNow();pageHiddenWallAt=Date.now()}
+  pageSuspended=true;resumeNeeded=true;
+  scoreboardPaintGeneration++;
+  matchSessionLoading=false;scheduledSessionLoading=false;passiveSessionLoading=false;
+  for(const task of pageTimers)task.pause();
+  for(const controller of pagePolls)controller.abort();pendingReads.clear();
+  if(standingsWorker?.pending.size)stopCalculationWorker();
+  resumeRefresh=null;
+  if(resumeTimer){clearTimeout(resumeTimer);resumeTimer=0}
+  if(renderFrame){cancelAnimationFrame(renderFrame);renderFrame=0}
+  if(scoreboardViewportFrame){cancelAnimationFrame(scoreboardViewportFrame);scoreboardViewportFrame=0}
+  if(deferredRenderTimer){clearTimeout(deferredRenderTimer);deferredRenderTimer=0}
+  if(clockTickTimer){clearTimeout(clockTickTimer);clockTickTimer=0}
+}
+function wakePageState(force=false){
+  if(document.hidden)return;
+  const wasSuspended=pageSuspended||resumeNeeded;
+  const slept=pageHiddenAt&&steadyNow()-pageHiddenAt>30000||pageHiddenWallAt&&Date.now()-pageHiddenWallAt>30000;
+  pageSuspended=false;pageHiddenAt=0;pageHiddenWallAt=0;
+  if(force!==true&&!wasSuspended&&!slept&&!pageHasSleepGap())return;
+  resumePageState(Boolean(slept));
+}
+window.addEventListener('focus',wakePageState);
+window.addEventListener('online',()=>wakePageState(true));
+window.addEventListener('pageshow',wakePageState);
+window.addEventListener('pagehide',suspendPageState);
+document.addEventListener('freeze',suspendPageState);
+document.addEventListener('resume',wakePageState);
 document.addEventListener('xcpc-qoj-sync-updated',()=>{
   if(pageIsVisible()&&state.canManage&&state.screen==='match')void pageTasks.submissions().catch(()=>{});
 });
@@ -2216,14 +2561,8 @@ for(const element of [document.querySelector('.topbar'),$('scoreboardScroll'),$(
 }
 document.addEventListener('visibilitychange',()=>{
   if(pageIsVisible()){
-    syncScoreboardHeading();
-    resumePageState();
+    wakePageState();
     return;
   }
-  for(const controller of pagePolls)controller.abort();
-  if(resumeTimer){clearTimeout(resumeTimer);resumeTimer=0}
-  if(renderFrame){cancelAnimationFrame(renderFrame);renderFrame=0}
-  if(scoreboardViewportFrame){cancelAnimationFrame(scoreboardViewportFrame);scoreboardViewportFrame=0}
-  if(deferredRenderTimer){clearTimeout(deferredRenderTimer);deferredRenderTimer=0}
-  if(clockTickTimer){clearTimeout(clockTickTimer);clockTickTimer=0}
+  if(!document.hidden)wakePageState();else suspendPageState();
 });

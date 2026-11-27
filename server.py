@@ -27,8 +27,11 @@ from contest_formats import MAX_UPLOAD, epoch_seconds, normalize_xcpcio, prepare
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
-BASE = "https://board.xcpcio.com/data/"
+BASE = "https://board-data.xcpcio.com/data/"
+LEGACY_BASE = "https://board.xcpcio.com/data/"
+DATA_BASES = (BASE, "https://raw.githubusercontent.com/xcpcio/board-data/main/data/")
 CATALOG_URL = BASE + "index/contest_list.json"
+CATALOG_SCHEMA_VERSION = 7
 HOST = "127.0.0.1"
 SESSION_FILE = DATA / "session.json"
 SUBMISSION_FILE = DATA / "qoj_submissions.json"
@@ -67,8 +70,10 @@ def fetch_json(url: str):
 
 def safe_contest_path(value: str) -> str:
     value = value.strip().strip("/")
-    if value.startswith(BASE):
-        value = value[len(BASE):].strip("/")
+    for base in (*DATA_BASES, LEGACY_BASE):
+        if value.startswith(base):
+            value = value[len(base):].strip("/")
+            break
     if value.endswith("/config.json"):
         value = value[:-12]
     if not re.fullmatch(r"[A-Za-z0-9_./-]+", value) or ".." in value.split("/"):
@@ -76,18 +81,48 @@ def safe_contest_path(value: str) -> str:
     return value
 
 
+def source_failure(url, error):
+    reason = f"HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else str(error)
+    return f"{url}：{reason}"
+
+
+def fetch_catalog_index():
+    errors = []
+    for base in DATA_BASES:
+        url = base + "index/contest_list.json"
+        try:
+            return fetch_json(url), url
+        except (OSError, ValueError) as error:
+            errors.append(source_failure(url, error))
+    raise ValueError("无法读取 xcpcio 比赛目录：" + "；".join(errors))
+
+
 def download_contest(path: str):
     path = safe_contest_path(path)
     if not path:
         raise ValueError("请填写 xcpcio 比赛数据路径")
-    result = {}
-    for name in ("config.json", "team.json", "run.json"):
-        result[name[:-5]] = fetch_json(BASE + path + "/" + name)
+    errors = []
+    for base in DATA_BASES:
+        result = {}
+        try:
+            for name in ("config.json", "team.json", "run.json"):
+                url = base + path + "/" + name
+                result[name[:-5]] = fetch_json(url)
+            break
+        except (OSError, ValueError) as error:
+            errors.append(source_failure(url, error))
+    else:
+        raise ValueError("无法下载比赛数据（官方数据源和备用仓库均失败）：" + "；".join(errors))
+    # Retry a complete snapshot at one source, never combine two revisions.
     organization_setting = result["config"].get("organizations") if isinstance(result["config"], dict) else None
     organization_file = organization_setting.get("url") if isinstance(organization_setting, dict) else None
-    organization_url = urljoin(BASE + path + "/", organization_file) if isinstance(organization_file, str) else ""
+    organization_url = urljoin(base + path + "/", organization_file) if isinstance(organization_file, str) else ""
+    for origin in (*DATA_BASES, LEGACY_BASE):
+        if organization_url.startswith(origin):
+            organization_url = base + organization_url[len(origin):]
+            break
     organization_location = urlparse(organization_url)
-    trusted_organization = organization_location.scheme == "https" and (organization_location.hostname or "").endswith(".xcpcio.com") and not organization_location.username and not organization_location.password and organization_location.path.endswith(".json")
+    trusted_organization = organization_location.scheme == "https" and ((organization_location.hostname or "").endswith(".xcpcio.com") or organization_url.startswith(DATA_BASES[1])) and not organization_location.username and not organization_location.password and organization_location.path.endswith(".json")
     if trusted_organization:
         try:
             result["organizations"] = fetch_json(organization_url)
@@ -96,7 +131,7 @@ def download_contest(path: str):
     result = normalize_xcpcio(result)
     if not result["run"]:
         raise ValueError("XCPCIO 没有提供逐次提交记录，暂不能重放这场比赛")
-    source = {"kind": "xcpcio", "format": "xcpcio", "source_url": BASE + path + "/config.json", "downloaded_at_ms": now_ms()}
+    source = {"kind": "xcpcio", "format": "xcpcio", "source_url": base + path + "/config.json", "downloaded_at_ms": now_ms()}
     store_contest(path, result, source)
     return {"path": path, "teams": len(result["team"]), "runs": len(result["run"]), "name": result["config"]["contest_name"]}
 
@@ -285,16 +320,16 @@ def contest_catalog(force=False):
                     cached = {**value, "updated_at": int(value.get("updated_at", 0)), "contests": cleaned}
         except (OSError, ValueError, TypeError, AttributeError, OverflowError):
             cached = None
-        if cached and cached.get("schema_version") == 6 and not force and 0 <= now - cached.get("updated_at", 0) < 3600:
+        if cached and cached.get("schema_version") == CATALOG_SCHEMA_VERSION and not force and 0 <= now - cached.get("updated_at", 0) < 3600:
             return {**cached, "stale": False}
         try:
-            index = fetch_json(CATALOG_URL)
+            index, source = fetch_catalog_index()
             if not isinstance(index, dict):
                 raise ValueError("赛事目录源格式无效")
             entries = catalog_entries(index)
             if not entries:
                 raise ValueError("赛事目录源没有有效比赛")
-            value = {"schema_version": 6, "source": CATALOG_URL, "updated_at": now, "contests": entries}
+            value = {"schema_version": CATALOG_SCHEMA_VERSION, "source": source, "updated_at": now, "contests": entries}
             write_json(CATALOG_FILE, value)
             return {**value, "stale": False}
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
@@ -344,6 +379,25 @@ def require_submission_window(active, timestamp=None):
     if not window["can_submit"]:
         raise ValueError(window["reason"])
     return window
+
+
+def require_cli_submit(active):
+    if not active:
+        raise ValueError("当前没有比赛")
+    if active.get("cli_submit_enabled") is not True:
+        raise PermissionError("本场比赛未开启主机命令行 Submit")
+    return require_submission_window(active)
+
+
+def cli_submit_context():
+    with STATE_LOCK:
+        active = session()
+        require_cli_submit(active)
+        config = read_json(DATA / "contests" / safe_contest_path(active["path"]) / "config.json", {})
+        problems = [str(problem.get("label", chr(65 + index))).upper()
+                    for index, problem in enumerate(config.get("problems", []))]
+        return {"session_id": active["session_id"], "name": active["name"], "problems": problems,
+                "language_defaults": active.get("language_defaults", {})}
 
 
 def _archive_current_locked(current=None):
@@ -621,6 +675,9 @@ def start_session(body):
         raise ValueError("赛制或历史行为选项无效")
     if mode == "icpc":
         scenario = "original"
+    cli_submit_enabled = body.get("cli_submit_enabled", False)
+    if not isinstance(cli_submit_enabled, bool):
+        raise ValueError("命令行 Submit 开关必须为布尔值")
     start_at = int(body.get("start_at_ms") or now_ms())
     current_time_ms = now_ms()
     if start_at > current_time_ms + 30 * 24 * 3600_000:
@@ -641,6 +698,7 @@ def start_session(body):
         "path": path, "name": contest["config"].get("contest_name", path),
         "qoj_url": qoj_url, "qoj_contest_id": contest_id,
         "mode": mode, "scenario": scenario,
+        "cli_submit_enabled": cli_submit_enabled,
         "own_name": str(body.get("own_name") or "我的 VP 队伍")[:80],
         "qoj_submission_clock_offset_ms": max(0, min(10 * 60_000, int(body.get("qoj_submission_clock_offset_ms") or 0))),
         "timing_source": "manual" if body.get("timing_source") == "manual" else "qoj",
@@ -1078,9 +1136,15 @@ def expire_lan_submit_jobs():
         if status in ("queued", "claimed"):
             reading_source = job["action"] == "source"
             rejudge = job["action"] == "rejudge"
-            enabled = rejudge and job.get("local") or LAN_ENABLED and settings["home" if reading_source else "submit"]
+            cli = job.get("channel") == "cli"
+            if cli:
+                enabled = active and active.get("cli_submit_enabled") is True
+            else:
+                enabled = rejudge and job.get("local") or LAN_ENABLED and settings["home" if reading_source else "submit"]
             if not enabled:
-                fail_lan_submit_job(job, "主机已关闭 Home，源码读取已取消" if reading_source else "主机已关闭局域网提交，代码未发送")
+                message = ("主机命令行 Submit 已关闭，代码未发送" if cli else
+                           "主机已关闭 Home，源码读取已取消" if reading_source else "主机已关闭局域网提交，代码未发送")
+                fail_lan_submit_job(job, message)
             elif not active or active.get("session_id") != job["session_id"]:
                 fail_lan_submit_job(job, "当前比赛已切换，源码读取已取消" if reading_source else "当前比赛已切换，代码未发送")
             elif not reading_source and not rejudge and not submission_window(active, now)["can_submit"]:
@@ -1115,6 +1179,14 @@ def lan_submit_status(ident, token):
         return public_lan_submit_job(read_lan_submit_job(ident, token))
 
 
+def cli_submit_status(ident, token):
+    with STATE_LOCK:
+        job = read_lan_submit_job(ident, token)
+        if job.get("channel") != "cli":
+            raise PermissionError("这不是命令行提交请求")
+        return lan_submit_status(ident, token)
+
+
 def queue_rejudge(body, active, ident, token, local):
     sid = active["session_id"]
     rows = expire_submission_attempts(sid, read_json(SUBMISSION_FILE, []))
@@ -1142,13 +1214,19 @@ def queue_rejudge(body, active, ident, token, local):
     return public_lan_submit_job(job)
 
 
-def queue_lan_submit(body, local=False):
+def queue_lan_submit(body, local=False, cli=False):
     with STATE_LOCK:
+        active = session()
         reading_source = body.get("action") == "source"
         rejudge = body.get("action") == "rejudge"
-        if not (rejudge and local or LAN_ENABLED and lan_settings()["home" if reading_source else "submit"]):
+        if cli:
+            if not local:
+                raise PermissionError("命令行 Submit 仅限主机本机使用")
+            require_cli_submit(active)
+            if body.get("action") not in ("inspect", "send"):
+                raise ValueError("命令行仅支持提交代码")
+        elif not (rejudge and local or LAN_ENABLED and lan_settings()["home" if reading_source else "submit"]):
             raise PermissionError("主机未开放 Home 源码查看" if reading_source else "主机未开放局域网提交")
-        active = session()
         if not active or active.get("session_id") != body.get("session_id"):
             raise ValueError("当前比赛已切换，请重新打开源码" if reading_source else "当前比赛已切换，请重新打开 Submit")
         ident, token = str(body.get("request_id", "")), str(body.get("token", ""))
@@ -1156,7 +1234,10 @@ def queue_lan_submit(body, local=False):
         if not re.fullmatch(r"[a-f0-9-]{32,36}", token):
             raise ValueError("转发请求凭证无效")
         if path.exists():
-            return public_lan_submit_job(read_lan_submit_job(ident, token))
+            existing = read_lan_submit_job(ident, token)
+            if (existing.get("channel") == "cli") != cli:
+                raise PermissionError("提交请求入口不匹配")
+            return public_lan_submit_job(existing)
         if not reading_source and not rejudge:
             require_submission_window(active)
         jobs = expire_lan_submit_jobs()
@@ -1180,10 +1261,13 @@ def queue_lan_submit(body, local=False):
             raise ValueError("比赛题号无效")
         job = {"id": ident, "token": token, "session_id": active["session_id"], "problem": problem,
                "action": body.get("action"), "status": "queued", "created_at_ms": now_ms()}
+        if cli:
+            job["channel"] = "cli"
         if job["action"] == "send":
             form = read_lan_submit_job(body.get("form_key"), body.get("form_token"))
             info = form.get("result", {})
             if (form["action"] != "inspect" or form["status"] != "done" or form["session_id"] != active["session_id"]
+                    or (form.get("channel") == "cli") != cli
                     or form["problem"] != problem or now_ms() - form["created_at_ms"] > 900_000):
                 raise ValueError("主机提交表单已失效，请重新选择题目")
             language = str(body.get("qoj_language") or "")
@@ -1567,6 +1651,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(value)
             if parsed.path == "/api/submit-relay/status":
                 return self._json(lan_submit_status(query.get("id", [""])[0], query.get("token", [""])[0]))
+            if parsed.path in ("/api/cli-submit/context", "/api/cli-submit/status"):
+                if not self._local_client():
+                    raise PermissionError("命令行 Submit 仅限主机本机使用")
+                if parsed.path.endswith("/context"):
+                    return self._json(cli_submit_context())
+                return self._json(cli_submit_status(query.get("id", [""])[0], query.get("token", [""])[0]))
             if parsed.path == "/api/history":
                 if not self._local_client():
                     raise PermissionError("只有主机可管理历史比赛")
@@ -1625,8 +1715,9 @@ class Handler(BaseHTTPRequestHandler):
                 path = query.get("path", [""])[0]
                 file = DATA / "own" / (safe_contest_path(path).replace("/", "__") + ".json")
                 return self._json(json.loads(file.read_text(encoding="utf-8")) if file.exists() else [])
-            if parsed.path in ("/", "/app.js", "/style.css"):
-                name = "index.html" if parsed.path == "/" else parsed.path[1:]
+            page_paths = ("/", "/home", "/board", "/scoreboard", "/analysis", "/settings", "/setting", "/waiting")
+            if parsed.path.rstrip("/") in page_paths or parsed.path in ("/", "/app.js", "/style.css"):
+                name = parsed.path[1:] if parsed.path in ("/app.js", "/style.css") else "index.html"
                 payload = (ROOT / "static" / name).read_bytes()
                 mime = {"index.html": "text/html", "app.js": "text/javascript", "style.css": "text/css"}[name]
                 self.send_response(200)
@@ -1661,6 +1752,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._local_client():
                     raise PermissionError("只有主机可修改局域网共享设置")
                 return self._json(save_lan_settings(body))
+            if self.path in ("/api/cli-submit/queue", "/api/cli-submit/cancel"):
+                if not self._local_client():
+                    raise PermissionError("命令行 Submit 仅限主机本机使用")
+                if self.path.endswith("/queue"):
+                    return self._json(queue_lan_submit(body, local=True, cli=True))
+                cli_submit_status(body.get("id"), body.get("token"))
+                return self._json(cancel_lan_submit(body))
             if self.path in ("/api/submit-relay/claim", "/api/submit-relay/begin", "/api/submit-relay/finish"):
                 if not self._local_client():
                     raise PermissionError("只有主机扩展可处理转发")

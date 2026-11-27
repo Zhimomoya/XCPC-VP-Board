@@ -40,13 +40,49 @@ bash start-ubuntu.sh
 
 扩展沿用浏览器当前的 QOJ 登录会话。遇到 QOJ 登录失效或需要交互的安全验证时，请在同一浏览器完成操作。Submit 和源码查看的细节见 [提交与源码查看](SUBMIT.md)。
 
+## 页面地址与刷新
+
+各页面可直接打开，导航支持刷新、浏览器前进和后退：
+
+| 地址 | 内容 |
+| --- | --- |
+| `/settings` | 主机比赛设置；主机打开根地址时默认进入此页。 |
+| `/home` | 本队成绩与提交。 |
+| `/board` | 实时榜单。 |
+| `/analysis` | 已公布的赛后分析。 |
+| `/waiting` | 等待主机启动比赛或预定开赛。 |
+
+队友打开根地址后，有当前比赛且开放 Home 时进入 Home，否则进入榜单或等待页。访问范围遵守主机共享设置；历史会话链接附带会话 ID，仅主机可查看。
+
+## 主机命令行提交
+
+在准备页的「榜单设置」中勾选 **开启主机命令行 Submit**，此项默认关闭，每场单独设置。ICPC 和 CCPC 模式均可使用。主机仍需保持服务、浏览器扩展和本地榜单页运行。
+
+首次使用时，在项目目录运行安装入口：
+
+```powershell
+# Windows
+.\install-submit.cmd
+```
+
+```bash
+# Ubuntu / Linux
+sh ./install-submit.sh
+```
+
+安装后重新打开终端，在源码目录运行 `submit A.cpp`，核对题目、编译器和 QOJ 账号后确认提交。`submit --help` 只显示帮助，可用来检查安装。也可不安装，直接在项目目录运行 `python submit.py A.cpp`（Ubuntu 使用 `python3`）。
+
+**移动或重命名项目文件夹后，在新位置重新运行安装入口。** Windows 与 Linux 分别安装。参数、卸载和回执未确认时的处理见 [提交与源码查看](SUBMIT.md#主机命令行-submit)。
+
 ## 给队友看榜
 
 上述启动脚本默认开启局域网访问。队友连接同一个受信任的局域网，用浏览器打开主机准备页 **队友访问** 里显示的地址。Ubuntu 的终端也会打印该地址。只看榜的队友无需安装扩展或下载项目。
 
 主机更换网络后，准备页会重新检测局域网地址。请把「队友访问」中更新后的链接发给队友。主机同时连接 Wi-Fi、网线或 VPN 时，选与队友处于同一网络的地址。
 
-队友把榜单切到后台时，网页会暂停自动读取和重绘。回到前台后，同一次请求会同步主机时间、当前比赛和本队提交。榜单会根据队伍数和题目数控制可见行范围，大榜单的计分分批执行。历史比赛数据使用压缩传输，以减少加载和切回页面时的卡顿。
+榜单切到后台或冻结时，网页会暂停读取、重绘和未完成计算。回到前台后，先同步主机时间、当前比赛、权限和本队提交，再显示最新状态；重新加载也会按当前页面地址恢复。
+
+大榜单仅渲染可见行附近的内容，历史数据整理、计分和赛后分析使用浏览器后台计算线程，Home 只接收本队结果。后台计算不可用时，计分和情景处理回退到分批执行。历史比赛使用压缩传输，同一页内切换导航会复用已加载的数据。
 
 主机在准备页的 **队友访问** 中决定是否开放更多功能。三个开关默认关闭。
 
@@ -62,10 +98,12 @@ bash start-ubuntu.sh
 
 下载和导入的比赛、VP 会话、历史记录及提交源码存放在本地 `data/`，运行时按需创建。要升级或换电脑时，先停止服务，备份 `data/`，再把它复制到新的项目目录。升级后重启服务、重新加载浏览器扩展，并刷新榜单和 QOJ 页面。
 
+比赛目录与下载使用 XCPCIO 官方数据域名；不可用时会尝试备用 GitHub 数据仓库，整场数据从同一来源下载。下载失败会显示原因，可以重试或导入自己的比赛文件。
+
 默认端口是 `8770`。自定义端口时，Windows 启动脚本使用 `-Port 8870`，Ubuntu 启动脚本使用 `--port 8870`，并相应修改浏览器与扩展中的地址。后台启动、自定义端口和 WSL 网络设置见 [启动方式与 Ubuntu / WSL 手册](UBUNTU.md)。
 
 - [比赛数据导入](IMPORT.md)介绍 XCPCIO、RankLand / SRK、CCPC 外榜和 DOMjudge Event Feed。
-- [提交与源码查看](SUBMIT.md)介绍语言、局域网转发和 QOJ 同步恢复。
+- [提交与源码查看](SUBMIT.md)介绍命令行安装与提交、语言、局域网转发和 QOJ 同步恢复。
 - [榜单规则与训练情景](RULES.md)介绍计分、封榜、奖牌和历史行为模拟。
 
 ## 项目结构
@@ -75,7 +113,8 @@ bash start-ubuntu.sh
 | `server.py`、`contest_formats.py`、`stable_clock.py` | 本地服务、比赛数据适配和校时 |
 | `static/` | 榜单页面 |
 | `qoj-bridge/` | Chrome、Edge 和 Chromium 的 QOJ 扩展 |
+| `submit.py`、`install-submit.py` 与对应启动入口 | 主机命令行提交及可选命令安装 |
 | `examples/` | 用于练习导入的虚构比赛 |
-| `tests/` | 可在项目根目录使用 Node.js 运行的验证脚本 |
+| `tests/` | 可在项目根目录使用 Node.js 或 Python 运行的验证脚本 |
 
-例如，运行 `node tests/verify-scoring.cjs` 检查计分规则，运行 `node tests/verify-vp-start.cjs` 检查 VP 起点识别。日常使用榜单只需 Python 和浏览器。
+例如，运行 `node tests/verify-scoring.cjs` 检查计分规则，运行 `node tests/verify-vp-start.cjs` 检查 VP 起点识别。新增的 Python 检查分别为 `python tests/verify-download-sources.py`、`python tests/verify-cli-submit.py` 和 `python tests/verify-submit-install.py`；Ubuntu 使用 `python3`。安装检查仅操作临时用户目录，提交检查使用模拟接口。日常使用榜单只需 Python 和浏览器。
