@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from server_runtime import default_server_url
 
 
 class SubmitError(Exception):
@@ -230,7 +231,7 @@ def main(argv=None):
     parser.add_argument("-p", "--problem", help="problem label; defaults to the source filename")
     parser.add_argument("-l", "--language", help="C, C++, Java or Python 3; defaults to the source extension")
     parser.add_argument("-y", "--yes", action="store_true", help="submit without the final confirmation prompt")
-    parser.add_argument("--server", default=os.environ.get("XCPC_BOARD_URL", "http://127.0.0.1:8770"),
+    parser.add_argument("--server", default=default_server_url(),
                         help="local scoreboard URL; also configurable with XCPC_BOARD_URL")
     parser.add_argument("--timeout", type=float, default=150, help="maximum receipt wait in seconds (default: 150)")
     args = parser.parse_args(argv)

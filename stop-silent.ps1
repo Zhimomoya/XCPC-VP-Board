@@ -2,6 +2,13 @@ param([ValidateRange(1, 65535)][int]$Port = 8770)
 
 $ErrorActionPreference = 'Stop'
 $projectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$runtimeFile = Join-Path $projectDir 'data\server-windows.json'
+$launchRecord = $null
+try {
+    $value = Get-Content -LiteralPath $runtimeFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($value.project_root -eq $projectDir -and [int]$value.port -gt 0 -and [int]$value.port -le 65535) { $launchRecord = $value }
+} catch {}
+if (-not $PSBoundParameters.ContainsKey('Port') -and $launchRecord) { $Port = [int]$launchRecord.port }
 $pidFile = Join-Path $projectDir "data\server-windows-$Port.pid"
 
 function Get-ScoreboardIdentity {
@@ -23,12 +30,13 @@ function Get-ScoreboardIdentity {
     }
 }
 
-if (-not (Test-Path -LiteralPath $pidFile)) {
+if (-not (Test-Path -LiteralPath $pidFile) -and -not ($launchRecord -and [int]$launchRecord.port -eq $Port)) {
     Write-Host "No silent scoreboard process was recorded for port $Port."
     exit 0
 }
 
-$savedPid = (Get-Content -LiteralPath $pidFile -Raw).Trim()
+$savedPid = if (Test-Path -LiteralPath $pidFile) { (Get-Content -LiteralPath $pidFile -Raw).Trim() } else { [string]$launchRecord.process_id }
+$isScoreboard = $false
 if ($savedPid -match '^\d+$') {
     $savedProcessId = [int]$savedPid
     $process = Get-Process -Id $savedProcessId -ErrorAction SilentlyContinue
@@ -55,5 +63,5 @@ if ($savedPid -match '^\d+$') {
         Write-Host "Removed a stale scoreboard PID record; PID $savedPid belongs to another process."
     }
 }
-Remove-Item -LiteralPath $pidFile -Force
+if (Test-Path -LiteralPath $pidFile) { Remove-Item -LiteralPath $pidFile -Force }
 if ($isScoreboard) { Write-Host "Scoreboard server on port $Port has stopped." }

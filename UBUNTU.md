@@ -36,7 +36,11 @@ powershell -ExecutionPolicy Bypass -File .\start-silent.ps1
 powershell -ExecutionPolicy Bypass -File .\stop-silent.ps1
 ```
 
-两个脚本都可以加 `-Port 8870`。默认日志位于 `data/logs/server-windows-8770.log`，错误日志使用 `.error.log` 后缀。
+也可双击 `start-silent.cmd`，启动失败时保留错误信息。默认优先尝试 8770，端口被占用或被 Windows 保留时自动选择其他端口，并显示实际地址至少 5 秒。重复启动会复用同一项目已有服务。
+
+停止脚本和主机 `submit` 会从本机 `data/server-windows.json` 读取实际端口；日志位于 `data/logs/server-windows-实际端口.log`，错误日志使用 `.error.log` 后缀。项目目录改变后不会沿用旧目录的启动记录。
+
+两个脚本都可以加 `-Port 8870`；此时端口不可用会报错，启动时再加 `-AutoPort` 可允许自动切换。更新后重启服务，重新加载浏览器扩展，再打开启动器显示的地址，扩展会记住新端口。
 
 ## 比赛时钟
 

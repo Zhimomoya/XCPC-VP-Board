@@ -50,7 +50,12 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       return;
     }
     const config=await chrome.storage.local.get(['serverUrl']);
-    const base=safeServer(config.serverUrl);
+    let hostBase=null;
+    try{
+      const page=new URL(sender.url||sender.tab?.url||'');
+      if(page.protocol==='http:'&&['127.0.0.1','localhost'].includes(page.hostname)&&sender.tab?.id)hostBase=safeServer(page.href);
+    }catch{}
+    const base=hostBase||safeServer(config.serverUrl);
     const isPost=message.type!=='VP_GET_SESSION';
     if(['VP_POST_OBSERVATION','VP_POST_CONTEST_INFO'].includes(message.type)&&!['127.0.0.1','localhost'].includes(new URL(base).hostname))throw Error('QOJ 页面识别仅能写入主机本机服务');
     const path=message.type==='VP_POST_SUBMISSIONS'?'/api/submissions':message.type==='VP_POST_SYNC_ERROR'?'/api/submission-sync-error':message.type==='VP_POST_OBSERVATION'?'/api/qoj-vp-observation':message.type==='VP_POST_CONTEST_INFO'?'/api/qoj-contest-info':'/api/session';
@@ -63,6 +68,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     });
     const body=await response.json();
     if(!response.ok)throw Error(body.error||String(response.status));
+    if(hostBase&&message.type==='VP_GET_SESSION'&&body.can_manage===true&&config.serverUrl!==base)await chrome.storage.local.set({serverUrl:base});
     reply({ok:true,body});
   })().catch(error=>reply({ok:false,error:error.message,qoj_kind:error.qojKind,qoj_status:error.qojStatus,retry_after_ms:error.retryAfterMs}));
   return true;
