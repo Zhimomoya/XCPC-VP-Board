@@ -62,8 +62,13 @@ function qojSubmitPage(action,data){
     const showAll=showAllLabel?.querySelector('input[type="checkbox"]')||(showAllLabel?.htmlFor?doc.getElementById(showAllLabel.htmlFor):null);
     const personal=Boolean(showAll&&!showAll.checked);
     if(action==='problem'){
-      const row=[...doc.querySelectorAll('tr')].find(tr=>norm(tr.querySelector('td')?.textContent).toUpperCase()===data.label.toUpperCase());
-      return{handle,problem_id:row?.querySelector('a[href*="/problem/"]')?.getAttribute('href')?.match(/\/problem\/(\d+)/)?.[1]||''};
+      const problems={};
+      for(const row of doc.querySelectorAll('tr')){
+        const label=norm(row.querySelector('td')?.textContent).toUpperCase();
+        const id=row.querySelector('a[href*="/problem/"]')?.getAttribute('href')?.match(/\/problem\/(\d+)/)?.[1];
+        if(/^[A-Z][A-Z0-9]?$/.test(label)&&/^\d{1,10}$/.test(id||''))problems[label]=id;
+      }
+      return{handle,problem_id:problems[String(data.label||'').toUpperCase()]||'',problems};
     }
     if(action==='rejudge_list'){
       const expected=new URL(data.expected_url);

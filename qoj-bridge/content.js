@@ -334,6 +334,13 @@
     }
   }
   chrome.runtime.onMessage?.addListener((message,sender,reply)=>{
+    if(message?.type==='VP_QOJ_SUBMITTED'){
+      if(message.session_id===lastSyncSession){
+        nextSyncAt=0;detailTimeCache.delete(String(message.qoj_id));
+        if(running)resumeQueued=true;
+      }
+      return false;
+    }
     if(message?.type==='VP_QOJ_SYNC_TICK'){
       sync().then(()=>reply({ok:true,delay_ms:hasSession?1000:5000}),()=>reply({ok:true,delay_ms:2000}));return true;
     }

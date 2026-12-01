@@ -1,6 +1,8 @@
 /* Reuse a verified QOJ tab for ordinary same-origin GETs. No cookie export. */
 (function(){
   const contexts=new Map();
+  const contextClock=()=>globalThis.performance?.now?.()??Date.now();
+  const startedReads=new Map();let readSequence=0;
   const allowed=url=>url.protocol==='https:'&&!url.port&&!url.username&&!url.password&&['qoj.ac','training.qoj.ac','pjudge.ac'].includes(url.hostname);
   const area=chrome.storage?.session,key='qojBrowserContexts';
   const ready=area?area.get(key).then(saved=>{
@@ -20,7 +22,13 @@
     save();
   };
   chrome.tabs?.onRemoved?.addListener(tabId=>{for(const tabs of contexts.values())tabs.delete(tabId)});
-  globalThis.xcpcFetchQojResponse=async(value,{networkOnly=false}={})=>{
+  chrome.runtime?.onMessage?.addListener((message,sender)=>{
+    if(message?.type!=='VP_QOJ_CONTEXT_STARTED')return false;
+    const waiting=startedReads.get(message.id);
+    try{if(waiting&&sender.tab?.id===waiting.tabId&&new URL(sender.url||sender.tab.url).origin===waiting.origin)waiting.resolve({started:true})}catch{}
+    return false;
+  });
+  globalThis.xcpcFetchQojResponse=async(value,{networkOnly=false,fresh=false}={})=>{
     const target=new URL(value);if(!allowed(target))throw Error('QOJ 页面地址无效');
     await ready;
     const tabs=contexts.get(target.origin);
@@ -29,11 +37,15 @@
         const tab=await chrome.tabs.get(tabId).catch(()=>null);
         if(!tab||new URL(tab.url||'about:blank').origin!==target.origin||tab.pendingUrl&&new URL(tab.pendingUrl).origin!==target.origin){tabs.delete(tabId);continue}
         if(tab.frozen||tab.discarded)continue;
-        let results,timer;
+        if(settings.cooldownUntil>contextClock())continue;
+        let results,timer,dispatchTimer;
+        const id=`${tabId}:${++readSequence}`;
+        const began=new Promise(resolve=>startedReads.set(id,{resolve,tabId,origin:target.origin}));
         try{
-          const execution=chrome.scripting.executeScript({target:{tabId},func:async(url,preferDocument)=>{
+          const execution=chrome.scripting.executeScript({target:{tabId},func:async(url,preferDocument,id)=>{
             const target=new URL(url);
             if(location.origin!==target.origin)return{unavailable:true};
+            try{globalThis.chrome?.runtime?.sendMessage({type:'VP_QOJ_CONTEXT_STARTED',id})?.catch?.(()=>{})}catch{}
             const samePage=()=>{
               const actual=new URL(location.href);
               const page=u=>u.searchParams.get('page')||'1';
@@ -53,12 +65,19 @@
             const html=await response.text();if(html.length>5000000)throw Error('QOJ 页面内容过大');
             const headers={};for(const name of ['Content-Type','Retry-After','Date','cf-mitigated'])headers[name]=response.headers.get(name);
             return{url:response.url,status:response.status,ok:response.ok,redirected:response.redirected,headers,html};
-          },args:[target.href,settings.preferDocument&&!networkOnly]});
+          },args:[target.href,settings.preferDocument&&!networkOnly,id]});
           // A suspended QOJ tab may never start its injected script or its own timer.
-          results=await Promise.race([execution,new Promise(resolve=>{timer=setTimeout(()=>resolve(null),17000)})]);
-          if(!results)break;
+          // Measure dispatch separately from network time: a running request can
+          // use its normal timeout; an asleep tab cannot stall Submit for 17s.
+          const dispatched=await Promise.race([execution.then(results=>({results})),began,new Promise(resolve=>{
+            dispatchTimer=setTimeout(()=>resolve(null),fresh||networkOnly?1200:2500);
+          })]);
+          clearTimeout(dispatchTimer);
+          if(!dispatched){settings.cooldownUntil=contextClock()+30000;break}
+          results=dispatched.results||await Promise.race([execution,new Promise(resolve=>{timer=setTimeout(()=>resolve(null),17000)})]);
+          if(!results){settings.cooldownUntil=contextClock()+30000;break}
         }catch{tabs.delete(tabId);continue}
-        finally{if(timer)clearTimeout(timer)}
+        finally{if(timer)clearTimeout(timer);if(dispatchTimer)clearTimeout(dispatchTimer);startedReads.delete(id)}
         const result=results?.[0]?.result;
         if(!result||result.unavailable){tabs.delete(tabId);continue}
         if(result.error)throw Error(result.error);

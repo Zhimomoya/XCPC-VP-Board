@@ -907,14 +907,14 @@ function problemBadgeStyle(problem){
 function renderHome(data,session,result,rankLabel,ownRow){
   if(!ownRow)return;
   ownRow.displayRankLabel=rankLabel;
-  patchHtml($('homeThead'),`<tr><th class="rank">RANK</th><th class="team">TEAM</th><th class="score" colspan="2">SCORE</th>${data.problems.map(problem=>`<th class="problem"><span${problemBadgeStyle(problem)}>${escapeHtml(problem.label)}</span></th>`).join('')}</tr>`);
+  patchHtml($('homeThead'),`<tr><th class="rank">RANK</th><th class="team">TEAM</th><th class="score" colspan="2">SCORE</th>${data.problems.map(problem=>`<th class="problem"><button type="button" class="problem-submit" data-submit-problem="${escapeHtml(problem.label)}" title="Submit ${escapeHtml(problem.label)}" ${maySubmit()&&!submitClosedReason()?'':'disabled'}><span${problemBadgeStyle(problem)}>${escapeHtml(problem.label)}</span></button></th>`).join('')}</tr>`);
   patchHtml($('homeTbody'),`<tr class="own starred"><td class="rank" title="按正式队伍成绩估算的最高名次">${escapeHtml(rankLabel)}</td><td class="team"><strong><span class="star-mark">★ </span>${escapeHtml(ownRow.name)}</strong><small>${escapeHtml(ownRow.organization)}</small></td><td class="solved">${ownRow.solved}</td><td class="penalty">${ownRow.penalty}</td>${data.problems.map(problem=>`<td class="problem">${cellHtml(ownRow,problem,result.firstSolve)}</td>`).join('')}</tr>`);
   renderHomeSubmissions(data,session,result.time);
 }
 
 function renderHomeSubmissions(data,session,time=Math.min(data.duration,Math.max(0,effectiveElapsed()))){
   const labels=new Map(data.problems.map(problem=>[problem.label.toUpperCase(),problem]));
-  const rows=state.submissions.filter(row=>row.status!=='send_cancelled'&&!isSendingRequest(row)).map(submission=>({...submission,contestTime:submissionContestTime(submission,session)})).filter(submission=>isLocalSendAttempt(submission)||Number.isFinite(submission.contestTime)&&submission.contestTime>=0&&(submission.from_submit||submission.contestTime<data.duration&&submission.contestTime<=time)).sort((a,b)=>b.contestTime-a.contestTime||String(b.id).localeCompare(String(a.id)));
+  const rows=submissionDisplayRows().filter(row=>row.status!=='send_cancelled'&&!isSendingRequest(row)).map(submission=>({...submission,contestTime:submissionContestTime(submission,session)})).filter(submission=>isLocalSendAttempt(submission)||Number.isFinite(submission.contestTime)&&submission.contestTime>=0&&(submission.from_submit||submission.contestTime<data.duration&&submission.contestTime<=time)).sort((a,b)=>b.contestTime-a.contestTime||String(b.id).localeCompare(String(a.id)));
   patchHtml($('homeSubmissions'),rows.map(submission=>{
     const problem=labels.get(String(submission.problem).toUpperCase()),status=statusType(submission.status),rawStatus=String(submission.status||'').toLowerCase();
     const remoteId=submission.qoj_id||(/^\d+$/.test(submission.id)?submission.id:null),submissionUrl=remoteId?new URL('/submission/'+remoteId,session.qoj_url).href:'';
@@ -935,7 +935,7 @@ function renderHomeSubmissions(data,session,time=Math.min(data.duration,Math.max
     const resultNote=waitingSync?'<small class="submission-time-note">Awaiting QOJ result</small>':'';
     const message=waitingSync?submissionMessage(state.syncHealth?.error||state.syncReadError,'Waiting for QOJ results to sync.'):['pending','awaiting_sync'].includes(rawStatus)?submissionMessage(submission.message,'Waiting for the QOJ verdict.'):'';
     return`<tr><td>${time}${pendingTime}</td><td>${badge}</td><td><span class="submission-result ${status} ${rawStatus}" title="${escapeHtml(message)}">${escapeHtml(verdictText)}</span>${resultNote}</td><td><div class="submission-actions">${submissionUrl?`<a class="submission-link" href="${escapeHtml(submissionUrl)}" target="_blank" rel="noopener">#${escapeHtml(remoteId)}</a>`:'—'}${sourceButton}</div></td></tr>`;
-  }).join('')||'<tr><td class="submission-empty" colspan="4">No submissions yet</td></tr>');
+  }).join('')||`<tr><td class="submission-empty${activeSubmitRequests().length?' submission-waiting':''}" colspan="4">${activeSubmitRequests().length?'Sending to QOJ…':'No submissions yet'}</td></tr>`);
 }
 
 function submissionSourceButton(row){
@@ -1939,7 +1939,33 @@ $('archiveBtn').onclick=async()=>{
 function submissionVerdict(row){
   return{correct:'CORRECT',incorrect:'WRONG ANSWER',wrong_answer:'WRONG ANSWER',memory_limit:'MEMORY LIMIT',time_limit:'TIME LIMIT',runtime_error:'RUNTIME ERROR',output_limit:'OUTPUT LIMIT',presentation_error:'PRESENTATION ERROR',pending:'PENDING',compile_error:'COMPILE ERROR',too_late:'TOO LATE',awaiting_sync:'PENDING'}[row.status]||String(row.status||'PENDING').toUpperCase();
 }
-const submitUi={form:null,generation:0,loading:false,busy:false,attempted:false,detailGeneration:0,details:null,detailSession:null,source:'',filename:'',preferredLanguage:''};
+const submitUi={form:null,generation:0,fileGeneration:0,loading:false,busy:false,busyRequest:null,requests:new Map(),acknowledged:new Map(),attempted:false,detailGeneration:0,details:null,detailSession:null,source:'',filename:'',preferredLanguage:''};
+function submissionDisplayRows(){
+  let rows=[...state.submissions];
+  if(state.archiveId)return rows;
+  for(const [ident,ack] of submitUi.acknowledged){
+    if(performance.now()-ack.at>600000){submitUi.acknowledged.delete(ident);continue}
+    if(ack.session_id!==state.session?.session_id)continue;
+    const index=rows.findIndex(row=>row.id===ident),current=rows[index];
+    if(current?.qoj_id&&current.qoj_id!==ack.row.qoj_id)continue;
+    const scanned=rows.find(row=>!row.from_submit&&String(row.id)===ack.row.qoj_id);
+    const row={...ack.row,...current,qoj_id:ack.row.qoj_id};
+    if(!current?.qoj_id)row.status='awaiting_sync';
+    if(scanned){Object.assign(row,scanned,{id:ident,from_submit:true,qoj_id:ack.row.qoj_id,time_provisional:false});rows=rows.filter(value=>value!==scanned)}
+    const position=rows.findIndex(value=>value.id===ident);
+    if(position<0)rows.push(row);else rows[position]=row;
+  }
+  return rows;
+}
+function activeSubmitRequests(){
+  if(state.archiveId)return[];
+  const rows=submissionDisplayRows(),active=new Map(rows.filter(isSendingRequest).map(row=>[row.id,row]));
+  for(const request of submitUi.requests.values()){
+    if(request.session_id!==state.session?.session_id)continue;
+    if(!rows.some(row=>row.id===request.rowId&&row.qoj_id))active.set(request.rowId,request);
+  }
+  return[...active.values()];
+}
 const rejudgeUi={active:new Set(),errors:new Map(),fileRequest:null};
 const rejudgeKey=(session,ident)=>`${session.session_id}:${ident}`;
 function submitClosedReason(){
@@ -1953,15 +1979,27 @@ function submitClosedReason(){
 }
 function updateSubmitAvailability(){
   const reason=submitClosedReason(),button=$('submitBtn');
-  const sending=state.archiveId?0:state.submissions.filter(isSendingRequest).length;
+  const requests=activeSubmitRequests(),sending=requests.length;
   if(button){
-    button.disabled=Boolean(reason)||submitUi.busy;button.title=reason||(submitUi.busy?'正在处理本次提交':'');
+    button.disabled=Boolean(reason)||submitUi.busy;
+    button.title=reason||(sending?`${sending} submission${sending===1?'':'s'} sending to QOJ. You can submit another file.`:'Submit source code');
     button.setAttribute('aria-busy',String(submitUi.busy||sending>0));
-    $('submitButtonLabel').textContent=submitUi.busy?'Submitting…':sending?`Submit · ${sending} in progress`:'Submit';
+    $('submitButtonLabel').textContent='Submit';
+    const count=$('submitPendingCount');
+    if(count){count.textContent=String(sending);count.classList.toggle('hidden',!sending);count.setAttribute('aria-label',`${sending} sending`)}
   }
   if($('submitDialog')?.open&&!submitUi.busy&&!submitUi.attempted&&reason){
     $('submitConfirm').disabled=true;$('submitStatus').textContent=reason;
   }
+}
+function updateSubmitComposer(){
+  $('submitConfirm').disabled=submitUi.busy||submitUi.loading||!submitUi.form||!submitUi.source.trim()||!$('submitLanguage').value||Boolean(submitClosedReason());
+  $('submitConfirm').textContent=submitUi.busy?'Sending…':submitUi.loading?'Checking…':'Submit';
+  $('submitDialog').classList.toggle('form-loading',submitUi.loading);
+  const option=$('submitLanguage').selectedOptions[0],compiler=$('submitCompiler');
+  if(compiler)compiler.textContent=option?.dataset.qojLabel||'';
+  const summary=$('submitSummary');
+  if(summary)summary.textContent=submitUi.filename&&$('submitProblem').value?`${$('submitProblem').value} · ${option?.value?option.textContent:'Select a language'}`:'';
 }
 const submitLanguageDefinitions=[
   {id:'c',label:'C',extensions:['c']},
@@ -1999,10 +2037,21 @@ function populateSubmitLanguages(form,preferred=''){
   const available=choice=>!form.languages.length||choice.available;
   const detected=choices.some(choice=>choice.id===preferred&&available(choice))?preferred:simpleLanguageId(form.languages.find(language=>language.value===form.selected)?.label||'');
   select.value=choices.some(choice=>choice.id===detected&&available(choice))?detected:'';
+  const compiler=$('submitCompiler');if(compiler)compiler.textContent=select.selectedOptions[0]?.dataset.qojLabel||'';
+}
+function rememberSubmitReceipt(session,request,outcome,row){
+  if(outcome?.outcome!=='accepted'||!/^\d{1,15}$/.test(String(outcome.qoj_id||'')))return;
+  submitUi.acknowledged.set(request.rowId,{session_id:session.session_id,at:performance.now(),row:{
+    id:request.rowId,from_submit:true,problem:request.problem,status:'awaiting_sync',submitted_at_ms:serverNow(),time_provisional:true,...row,qoj_id:String(outcome.qoj_id),
+  }});
+  while(submitUi.acknowledged.size>64)submitUi.acknowledged.delete(submitUi.acknowledged.keys().next().value);
+  if(state.session?.session_id===session.session_id&&!state.archiveId){updateSubmitAvailability();requestRender()}
 }
 function detectSubmitFile(file){
   const name=file?.name||'',dot=name.lastIndexOf('.'),base=dot>0?name.slice(0,dot):name,extension=dot>0?name.slice(dot+1).toLowerCase():'';
-  const problem=[...$('submitProblem').options].find(option=>option.value&&option.value.toLowerCase()===base.toLowerCase());
+  const options=[...$('submitProblem').options];
+  const prefix=base.match(/^([a-z])(?:\d+|[-_].*)$/i)?.[1];
+  const problem=options.find(option=>option.value&&option.value.toLowerCase()===base.toLowerCase())||options.find(option=>prefix&&option.value.toLowerCase()===prefix.toLowerCase());
   const language=submitLanguageDefinitions.find(definition=>definition.extensions.includes(extension));
   return{problem:problem?.value||'',language:language?.id||''};
 }
@@ -2066,7 +2115,7 @@ async function remoteSubmitRequest(action,payload,stillNeeded=()=>true,onQueued=
     // A lost enqueue response does not authorize sending the code a second time.
     job={status:'unknown'};
   }
-  onQueued(job);
+  onQueued({...job,id:request_id});
   const deadline=performance.now()+(action==='inspect'?25000:150000);
   while(!['done','failed','uncertain'].includes(job.status)){
     if(!stillNeeded()){
@@ -2078,7 +2127,7 @@ async function remoteSubmitRequest(action,payload,stillNeeded=()=>true,onQueued=
       throw Error(['send','rejudge'].includes(action)?'未能确认主机回执，请先查看 QOJ，勿重复发送':
         action==='inspect'?'等待主机读取 QOJ 表单超时，代码未发送。请点 Retry 重试。':'等待主机扩展超时，请检查主机浏览器和扩展');
     }
-    if(action==='send')$('submitStatus').textContent=job.status==='sending'?'主机正在提交到 QOJ…':'等待主机扩展转发…';
+    if(action==='send'&&submitUi.busy&&submitUi.form?.form_key===payload.form_key)$('submitStatus').textContent=job.status==='sending'?'主机正在提交到 QOJ…':'等待主机扩展转发…';
     await new Promise(resolve=>setTimeout(resolve,700));
     try{job=await relayPost('status',{id:request_id,token})}catch(error){if(error.status&&error.status<500)throw error}
   }
@@ -2117,12 +2166,12 @@ async function loadSubmitProblem(){
   if(submitClosedReason()){$('submitStatus').textContent=submitClosedReason();return}
   if(!label){$('submitStatus').textContent='请选择源码文件或题目';return}
   submitUi.loading=true;
+  updateSubmitComposer();
   $('submitStatus').textContent=state.canManage?'正在读取 QOJ 提交表单…':'等待主机扩展读取 QOJ 提交表单…';
   try{
     let form;
     if(!state.canManage)form=await remoteSubmitRequest('inspect',{session_id:session.session_id,problem:label},()=>generation===submitUi.generation&&$('submitDialog').open&&state.session?.session_id===session.session_id);
     else{
-      await submitExtension('VP_SUBMIT_BRIDGE_PING',{},2000);
       form=await submitExtension('VP_OPEN_SUBMIT_FORM',{session_id:session.session_id,problem:label},25000);
     }
     if(generation!==submitUi.generation||!$('submitDialog').open||state.session?.session_id!==session.session_id){closeSubmitForm(form);return}
@@ -2139,7 +2188,7 @@ async function loadSubmitProblem(){
     $('retrySubmitForm').textContent=state.canManage&&document.documentElement.dataset.xcpcSubmitBridge!=='1'?'Reload page':'Retry';
     $('retrySubmitForm').classList.remove('hidden');
   }}
-  finally{if(generation===submitUi.generation)submitUi.loading=false}
+  finally{if(generation===submitUi.generation){submitUi.loading=false;updateSubmitComposer()}}
 }
 async function sendSolution(event){
   event.preventDefault();if(submitUi.busy||!submitUi.form||!maySubmit())return;
@@ -2147,15 +2196,27 @@ async function sendSolution(event){
   const session=state.session,form=submitUi.form,source=submitUi.source,selectedLanguage=$('submitLanguage').selectedOptions[0],language=selectedLanguage?.dataset.qojValue,problem=$('submitProblem').value;
   if(!source.trim()||new TextEncoder().encode(source).length>262144){$('submitStatus').textContent='源码不能为空，且不能超过 256 KiB';return}
   if(!language){$('submitStatus').textContent='请选择语言';return}
-  const languageLabel=selectedLanguage.textContent,filename=submitUi.filename;
-  if(!confirm(`提交 ${problem} · ${languageLabel}\n${filename}\nQOJ 账号：${submitUi.form.handle}`))return;
-  submitUi.busy=true;submitUi.attempted=true;
+  const languageLabel=selectedLanguage.textContent,filename=submitUi.filename,requestId=requestUuid();
+  submitUi.busy=true;submitUi.busyRequest=requestId;submitUi.attempted=true;
+  $('submitDialog').dataset.sendRequest=requestId;
+  const request={session_id:session.session_id,rowId:'submit-'+requestId,problem};
+  submitUi.requests.set(requestId,request);
   updateSubmitAvailability();
   for(const id of ['submitConfirm','submitProblem','submitLanguage','submitFile'])$(id).disabled=true;
   $('submitStatus').textContent='正在提交到 QOJ…';
+  const ownsComposer=()=>$('submitDialog').dataset.sendRequest===requestId;
+  const releaseComposer=()=>{
+    if(submitUi.busyRequest!==requestId)return;
+    submitUi.busy=false;submitUi.busyRequest=null;
+    if(submitUi.form===form)submitUi.form=null;
+    for(const id of ['submitProblem','submitLanguage','submitFile'])$(id).disabled=false;
+    updateSubmitAvailability();
+  };
   const showHome=row=>{
-    if($('submitDialog').dataset.sessionId===session.session_id)$('submitDialog').close();
-    $('submitFile').value='';submitUi.source='';submitUi.filename='';
+    if(ownsComposer()){
+      $('submitDialog').close();$('submitFile').value='';submitUi.source='';submitUi.filename='';
+    }
+    releaseComposer();
     if(state.session?.session_id!==session.session_id||state.archiveId||state.screen!=='match'||!mayView('home'))return;
     if(row&&!state.submissions.some(value=>value.id===row.id))state.submissions.push(row);
     switchMatchView('home');render();
@@ -2165,29 +2226,37 @@ async function sendSolution(event){
   };
   let receipt=null,outcome=null;
   try{
-    const requestId=requestUuid();
     if(form.relay){
-      outcome=await remoteSubmitRequest('send',{session_id:session.session_id,problem,language:languageLabel,qoj_language:language,source,filename,form_key:form.form_key,form_token:form.form_token},()=>true,()=>{receipt={relay:true};showHome()});
+      outcome=await remoteSubmitRequest('send',{session_id:session.session_id,problem,language:languageLabel,qoj_language:language,source,filename,form_key:form.form_key,form_token:form.form_token},()=>true,job=>{request.rowId='submit-'+job.id;receipt={relay:true};showHome()});
+      rememberSubmitReceipt(session,request,outcome);
     }else{
       receipt=await post('/api/submit/prepare',{session_id:session.session_id,request_id:requestId,problem,language:languageLabel,source,filename});
       showHome(receipt.submission);
       try{outcome=await submitExtension('VP_SEND_SOLUTION',{session_id:session.session_id,form_key:form.form_key,request_id:requestId,language,source},80000)}
       catch(error){outcome={outcome:'uncertain',message:error.message}}
-      await post('/api/submit/finish',{session_id:session.session_id,id:receipt.submission.id,...outcome});
+      rememberSubmitReceipt(session,request,outcome,receipt.submission);
+      const completed=await post('/api/submit/finish',{session_id:session.session_id,id:receipt.submission.id,...outcome});
+      if(state.session?.session_id===session.session_id&&!state.archiveId&&completed?.id){
+        const index=state.submissions.findIndex(row=>row.id===completed.id);
+        if(index>=0)state.submissions[index]=completed;else state.submissions.push(completed);
+      }
     }
-    $('submitStatus').textContent=outcome.message;
+    if(ownsComposer())$('submitStatus').textContent=outcome.message;
     if(state.session?.session_id===session.session_id&&!state.archiveId){
       const rows=await matchSubmissions(session.session_id);
       if(state.session?.session_id===session.session_id&&!state.archiveId){state.submissions=rows;render()}
     }
-  }catch(error){$('submitStatus').textContent=(receipt?'请先核对提交记录和 QOJ，避免重复提交。 ':'')+error.message}
+  }catch(error){if(ownsComposer())$('submitStatus').textContent=(receipt?'请先核对提交记录和 QOJ，避免重复提交。 ':'')+error.message}
   finally{
     if(receipt)await closeSubmitForm(form);
-    submitUi.busy=false;
-    for(const id of ['submitProblem','submitLanguage','submitFile'])$(id).disabled=false;
-    // Once a request was prepared, require reopening the form before a new send.
-    $('submitConfirm').disabled=Boolean(receipt)||!submitUi.form||Boolean(submitClosedReason());
+    submitUi.requests.delete(requestId);
+    if(submitUi.busyRequest===requestId){
+      submitUi.busy=false;submitUi.busyRequest=null;
+      for(const id of ['submitProblem','submitLanguage','submitFile'])$(id).disabled=false;
+    }
+    if(ownsComposer())updateSubmitComposer();
     updateSubmitAvailability();
+    if(state.session?.session_id===session.session_id)requestRender();
     syncSubmissionDialogs();
   }
 }
@@ -2266,7 +2335,7 @@ async function refreshSubmissionSource(){
 }
 function initializeSubmissionUI(){
   const holder=document.createElement('div');
-  holder.innerHTML=`<dialog id="submitDialog" class="submission-dialog"><header><h2>Submit</h2><button type="button" data-close-dialog="submitDialog" aria-label="关闭">×</button></header><form id="solutionForm"><label>Source files<input id="submitFile" type="file" accept=".c,.cc,.cpp,.cxx,.c++,.java,.py" required></label><label>Problem<select id="submitProblem" required></select></label><label>Language<select id="submitLanguage" required></select></label><p id="submitAccount" class="submit-account"></p><p id="submitStatus" class="submit-status" role="status" aria-live="polite"></p><button id="retrySubmitForm" class="secondary compact hidden" type="button">Retry</button><footer><button type="button" class="secondary" data-close-dialog="submitDialog">Cancel</button><button id="submitConfirm" class="submit-primary" type="submit" disabled>Submit</button></footer></form></dialog>
+  holder.innerHTML=`<dialog id="submitDialog" class="submission-dialog"><header><h2>Submit</h2><button type="button" data-close-dialog="submitDialog" aria-label="Close">×</button></header><form id="solutionForm"><label id="submitFileDrop" class="submit-source-label">Source files<input id="submitFile" type="file" accept=".c,.cc,.cpp,.cxx,.c++,.java,.py" required><small id="submitFileMeta" class="submit-file-meta">Choose or drop one source file</small></label><label>Problem<select id="submitProblem" required></select></label><label>Language<select id="submitLanguage" required></select><small id="submitCompiler" class="submit-compiler"></small></label><div class="submit-connection"><p id="submitAccount" class="submit-account"></p><p id="submitStatus" class="submit-status" role="status" aria-live="polite"></p><button id="retrySubmitForm" class="secondary compact hidden" type="button">Retry</button></div><footer><span id="submitSummary" class="submit-summary"></span><button type="button" class="secondary" data-close-dialog="submitDialog">Cancel</button><button id="submitConfirm" class="submit-primary" type="submit" title="Submit (Ctrl+Enter)" disabled>Submit</button></footer></form></dialog>
   <dialog id="submissionSourceDialog" class="submission-dialog detail-dialog source-dialog"><header><h2 id="submissionSourceTitle">Source code</h2><button type="button" data-close-dialog="submissionSourceDialog" aria-label="Close">×</button></header><div class="submission-source-body"><div class="submission-source-toolbar"><span id="submissionSourceFilename"></span><a id="submissionQojLink" target="_blank" rel="noopener">QOJ ↗</a><button id="refreshSubmissionSource" class="secondary compact" type="button">Reload</button><button id="downloadSubmissionSource" class="secondary compact" type="button">Download</button></div><pre id="submissionSource" class="submission-code hidden" tabindex="0" aria-label="Source code"></pre><p id="submissionSourceStatus" class="submit-status" role="status" aria-live="polite"></p></div></dialog>`;
   document.body.append(holder);
   const rejudgeFile=document.createElement('input');rejudgeFile.type='file';rejudgeFile.accept='.c,.cc,.cpp,.cxx,.c++,.java,.py,.txt';rejudgeFile.hidden=true;
@@ -2277,35 +2346,66 @@ function initializeSubmissionUI(){
   };
   holder.querySelectorAll('[data-close-dialog]').forEach(button=>button.onclick=()=>{if(button.dataset.closeDialog==='submitDialog'&&submitUi.busy)return;$(button.dataset.closeDialog).close()});
   $('submitDialog').addEventListener('cancel',event=>{if(submitUi.busy)event.preventDefault()});
-  $('submitDialog').addEventListener('close',()=>{submitUi.generation++;submitUi.loading=false;if(!submitUi.busy)closeSubmitForm()});
+  $('submitDialog').addEventListener('close',()=>{if($('submitDialog').open)return;submitUi.generation++;submitUi.fileGeneration++;submitUi.loading=false;if(!submitUi.busy)closeSubmitForm()});
   $('submissionSourceDialog').addEventListener('close',()=>{if(!$('submissionSourceDialog').open)clearSubmissionSourceView()});
-  $('submitProblem').onchange=loadSubmitProblem;$('submitLanguage').onchange=()=>{$('submitConfirm').disabled=!submitUi.form||!submitUi.source||!$('submitLanguage').value||Boolean(submitClosedReason())};$('solutionForm').onsubmit=sendSolution;
+  $('submitProblem').onchange=loadSubmitProblem;
+  $('submitLanguage').onchange=()=>{submitUi.preferredLanguage=$('submitLanguage').value;updateSubmitComposer()};
+  $('solutionForm').onsubmit=sendSolution;
+  $('solutionForm').addEventListener('keydown',event=>{if((event.ctrlKey||event.metaKey)&&event.key==='Enter'&&!$('submitConfirm').disabled){event.preventDefault();$('solutionForm').requestSubmit()}});
   $('retrySubmitForm').onclick=()=>{
     if(state.canManage&&document.documentElement.dataset.xcpcSubmitBridge!=='1'){location.reload();return}
     void loadSubmitProblem();
   };
-  $('submitFile').onchange=async()=>{
-    const file=$('submitFile').files[0];submitUi.source='';submitUi.filename='';$('submitConfirm').disabled=true;
-    if(!file)return;
+  const chooseSource=async file=>{
+    const fileGeneration=++submitUi.fileGeneration;
+    submitUi.source='';submitUi.filename='';$('submitConfirm').disabled=true;
+    $('submitFileMeta').textContent=file?`${file.name} · ${file.size<1024?file.size+' B':(file.size/1024).toFixed(1)+' KiB'}`:'Choose or drop one source file';
+    if(!file){updateSubmitComposer();return}
     if(file.size>262144){$('submitStatus').textContent='源码不能超过 256 KiB';$('submitFile').value='';return}
-    const generation=submitUi.generation,detected=detectSubmitFile(file),source=await file.text();
-    if(generation!==submitUi.generation||!$('submitDialog').open)return;
+    const generation=submitUi.generation,detected=detectSubmitFile(file);
+    let source;
+    try{source=await file.text()}catch(error){if(fileGeneration===submitUi.fileGeneration)$('submitStatus').textContent='无法读取源码文件，请重新选择：'+error.message;return}
+    if(generation!==submitUi.generation||fileGeneration!==submitUi.fileGeneration||!$('submitDialog').open)return;
+    if(!source.trim()){$('submitStatus').textContent='源码不能为空';return}
     submitUi.source=source;submitUi.filename=file.name;submitUi.preferredLanguage=detected.language;
     if(detected.problem&&$('submitProblem').value!==detected.problem){$('submitProblem').value=detected.problem;await loadSubmitProblem()}
     else if(!$('submitProblem').value)$('submitStatus').textContent='未从文件名识别出题目，请手动选择';
-    else if(submitUi.form){populateSubmitLanguages(submitUi.form,detected.language);$('submitConfirm').disabled=!$('submitLanguage').value||Boolean(submitClosedReason())}
+    else if(submitUi.form){populateSubmitLanguages(submitUi.form,detected.language);$('submitConfirm').disabled=!$('submitLanguage').value||Boolean(submitClosedReason());$('submitStatus').textContent=$('submitLanguage').value?'':'请选择语言'}
     else if(!submitUi.loading)await loadSubmitProblem();
+    updateSubmitComposer();
   };
-  $('submitBtn').onclick=()=>{
+  $('submitFile').onchange=()=>void chooseSource($('submitFile').files[0]);
+  const drop=$('submitFileDrop');
+  for(const type of ['dragenter','dragover'])drop.addEventListener(type,event=>{event.preventDefault();drop.classList.add('drag-over')});
+  drop.addEventListener('dragleave',()=>drop.classList.remove('drag-over'));
+  drop.addEventListener('drop',event=>{
+    event.preventDefault();drop.classList.remove('drag-over');
+    if(submitUi.busy||!event.dataTransfer?.files.length)return;
+    if(event.dataTransfer.files.length!==1){
+      submitUi.fileGeneration++;submitUi.source='';submitUi.filename='';$('submitFile').value='';
+      $('submitFileMeta').textContent='Choose one source file';$('submitStatus').textContent='请选择一个源码文件';updateSubmitComposer();return;
+    }
+    $('submitFile').files=event.dataTransfer.files;void chooseSource(event.dataTransfer.files[0]);
+  });
+  const openSubmit=problem=>{
     if(submitUi.busy||!maySubmit()||submitClosedReason())return;
     submitUi.attempted=false;
+    submitUi.generation++;submitUi.fileGeneration++;
+    const previous=submitUi.form;submitUi.form=null;if(previous)void closeSubmitForm(previous);
+    delete $('submitDialog').dataset.sendRequest;
     submitUi.loading=false;$('retrySubmitForm').classList.add('hidden');
     submitUi.source='';submitUi.filename='';submitUi.preferredLanguage='';$('submitFile').value='';
     $('submitDialog').dataset.sessionId=state.session.session_id;$('submitAccount').textContent='';
     $('submitProblem').replaceChildren(new Option('Select a problem',''),...state.data.problems.map(problem=>new Option(problem.label,problem.label)));
+    if(problem)$('submitProblem').value=problem;
+    $('submitFileMeta').textContent='Choose or drop one source file';
     populateSubmitLanguages({languages:[],selected:''});$('submitStatus').textContent='请选择源码文件；选择题目后会校验 QOJ 语言';$('submitConfirm').disabled=true;
     $('submitDialog').showModal();
+    $('submitFile').focus();updateSubmitComposer();
+    if(problem)void loadSubmitProblem();
   };
+  $('submitBtn').onclick=()=>openSubmit('');
+  $('homeThead').addEventListener('click',event=>{const button=event.target.closest('[data-submit-problem]');if(button&&!button.disabled)openSubmit(button.dataset.submitProblem)});
   $('homeSubmissions').onclick=event=>{
     const source=event.target.closest('button[data-submission-id]');if(source){void openSubmissionSource(source.dataset.submissionId);return}
     const button=event.target.closest('button[data-rejudge-id]');if(!button||!maySubmit()||!state.session)return;

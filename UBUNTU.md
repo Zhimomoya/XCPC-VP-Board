@@ -4,7 +4,9 @@
 
 安装 Python 3.10 或以上。进入解压后的项目目录，运行 `python3 server.py`，然后访问 [http://127.0.0.1:8770/](http://127.0.0.1:8770/)。
 
-需要让队友访问时，运行 `bash start-ubuntu.sh`，它等同于 `python3 server.py --lan`。主机继续用本机地址，队友使用终端打印的局域网地址。首次启动显示 `Contest data: 0 downloaded` 时，可以从准备页下载历史比赛或导入本地文件。
+需要让队友访问时，运行 `bash start-ubuntu.sh`。启动脚本优先尝试 8770，端口不可用时自动更换，显示实际访问地址至少 5 秒后继续前台运行。主机打开终端显示的本机地址，队友使用打印的局域网地址或“队友访问”链接。首次启动显示 `Contest data: 0 downloaded` 时，可以从准备页下载历史比赛或导入本地文件。
+
+直接使用 `python3 server.py --lan` 时默认固定为 8770，端口不可用需自行指定 `--port`。防火墙规则应放行实际使用的端口。
 
 若启用了 UFW，在可信网络上按需放行使用的 TCP 端口。例如默认端口可运行 `sudo ufw allow 8770/tcp`。如果队友仍连不上，确认两台设备可以在同一网络中互访，校园网和公共 Wi-Fi 可能隔离设备。
 
@@ -27,7 +29,9 @@ bash start-silent.sh
 bash stop-silent.sh
 ```
 
-自定义端口用 `bash start-silent.sh --port 8870` 和 `bash stop-silent.sh 8870`。默认日志位于 `data/logs/server-ubuntu-8770.log`。
+前台和后台入口默认自动选择可用端口；后台入口确认服务就绪后退出，服务继续独立运行。实际端口及 PID 保存在本机 `data/server-ubuntu.json`，`bash stop-silent.sh` 和主机 `submit` 会自动读取。重复启动及旧版 PID 记录升级会复用本项目服务，避免多个进程同时写数据；停止后再启动仍优先尝试 8770。
+
+自定义端口用 `bash start-silent.sh --port 8870` 和 `bash stop-silent.sh 8870`，显式端口不可用会报错；添加 `--auto-port` 可允许更换。前台入口支持同样的端口参数。日志位于 `data/logs/server-ubuntu-实际端口.log`。Windows 和 Linux 使用独立记录，复制目录不会据旧记录停止其他项目的进程。
 
 **Windows**
 

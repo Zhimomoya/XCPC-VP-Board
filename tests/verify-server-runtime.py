@@ -22,12 +22,22 @@ with tempfile.TemporaryDirectory(prefix="xcpc runtime ") as temporary:
     assert runtime.launch_record(root) == record
     assert runtime.default_server_url(root, "win32", {}) == "http://127.0.0.1:9058"
     assert runtime.default_server_url(root, "linux", {}) == default
+    linux_file = root / "data" / runtime.LINUX_RECORD_NAME
+    linux_record = {**record, "port": 8871}
+    linux_file.write_text(json.dumps(linux_record), encoding="utf-8")
+    assert runtime.launch_record(root, "linux") == linux_record
+    assert runtime.default_server_url(root, "linux", {}) == "http://127.0.0.1:8871"
+    assert runtime.default_server_url(root, "win32", {}) == "http://127.0.0.1:9058"
+    assert runtime.default_server_url(root, "linux", {"XCPC_BOARD_URL": "http://localhost:9999"}) == "http://localhost:9999"
     assert runtime.default_server_url(root, "win32", {"XCPC_BOARD_URL": "http://localhost:9999"}) == "http://localhost:9999"
     for invalid in [[], {}, {**record, "project_root": str(root / "another copy")},
                     {**record, "port": True}, {**record, "port": 65536}, {**record, "process_id": -1}]:
         record_file.write_text(json.dumps(invalid), encoding="utf-8")
         assert runtime.launch_record(root) is None, invalid
         assert runtime.default_server_url(root, "win32", {}) == default
+        linux_file.write_text(json.dumps(invalid), encoding="utf-8")
+        assert runtime.launch_record(root, "linux") is None
+        assert runtime.default_server_url(root, "linux", {}) == default
     record_file.write_text("broken JSON", encoding="utf-8")
     assert runtime.launch_record(root) is None
 
@@ -76,4 +86,4 @@ with patch.object(runtime.socket, "socket", ReservedPorts):
     else:
         raise AssertionError("Reserved explicit port was accepted")
 
-print("PASS: occupied/reserved ports, project/BOM validation, CLI discovery, overrides and Linux default")
+print("PASS: occupied/restricted ports, project/BOM validation, separate Windows/Linux CLI discovery and overrides")

@@ -28,6 +28,8 @@ XCPC Board 是给 ICPC / CCPC 队伍做 VP（虚拟参赛）的本地榜单。�
 bash start-ubuntu.sh
 ```
 
+Ubuntu 启动脚本也会优先尝试 8770，不可用时自动换端口，并显示实际地址至少 5 秒。重复启动会复用本项目已有服务。实际端口保存在 `data/server-ubuntu.json`，与 Windows 的记录独立；`bash stop-silent.sh` 和主机 `submit` 会自动读取。
+
 ### 3. 打开榜单并连接扩展
 
 用刚才安装扩展的浏览器打开启动器显示的本机地址（默认 [http://127.0.0.1:8770/](http://127.0.0.1:8770/)），并在同一浏览器登录 QOJ。扩展会自动记住已连接主机页面的实际端口；需要手动连接时，在扩展弹窗填写同一地址，点击 **保存并连接**。QOJ 用户名会自动识别，识别失败时再手动填写。做 VP 时保持主机的榜单页打开。
@@ -41,6 +43,12 @@ bash start-ubuntu.sh
 第一次使用也可以先熟悉导入流程。在「历史比赛」展开 **导入比赛数据**，选择 [示例 JSON](examples/contest-replay.json)，点击 **检查数据 → 导入并选择**。示例是一道题的虚构历史记录。
 
 扩展沿用浏览器当前的 QOJ 登录会话。遇到 QOJ 登录失效或需要交互的安全验证时，请在同一浏览器完成操作。Submit 和源码查看的细节见 [提交与源码查看](SUBMIT.md)。
+
+## 网页 Submit
+
+点击顶栏 **Submit** 或 Home 表头的题号，选择或拖入一个源码文件，核对题目、QOJ 账号和实际编译器后点击 **Submit**，也可按 **Ctrl+Enter**。支持 UTF-8 单源码文件，不超过 256 KiB；同时拖入多个文件会拒绝并清空旧选择。
+
+登记后回到 Home，收到回执就显示 QOJ 编号，判题结果随后更新。顶栏数字表示仍在发送的数量，可以继续准备下一份代码。表单和回执在扩展中解析，减少重复读取；发送前仍核对当前账号和保存的源码。回执未确认时先到 Home / QOJ 核对。详细行为见 [提交与源码查看](SUBMIT.md)。
 
 ## 页面地址与刷新
 
@@ -102,9 +110,9 @@ sh ./install-submit.sh
 
 比赛目录与下载使用 XCPCIO 官方数据域名；不可用时会尝试备用 GitHub 数据仓库，整场数据从同一来源下载。下载失败会显示原因，可以重试或导入自己的比赛文件。
 
-Windows 静默启动默认自动避开占用或系统保留的端口。显式指定 `-Port 8870` 时，该端口不可用会报错；再加 `-AutoPort` 可允许自动换端口。Ubuntu 启动脚本使用 `--port 8870`，直接运行 `python server.py` 仍默认使用 `8770`。队友使用准备页显示的最新共享地址。
+Windows 静默启动和 Ubuntu 启动脚本默认自动避开不可用的端口。Windows 显式指定 `-Port 8870` 时，该端口不可用会报错；再加 `-AutoPort` 可允许换端口。Ubuntu 使用 `--port 8870` 固定端口，加 `--auto-port` 可允许更换。直接运行 `python server.py` 仍默认使用 `8770`。队友使用准备页显示的最新共享地址。
 
-Windows 的实际端口和进程信息保存在本机 `data/server-windows.json`。复制项目到其他目录后不会使用旧目录的记录。命令行的 `--server`、环境变量 `XCPC_BOARD_URL` 优先于启动记录。后台启动、自定义端口和 WSL 网络设置见 [启动方式与 Ubuntu / WSL 手册](UBUNTU.md)。
+Windows 的实际端口和进程信息保存在本机 `data/server-windows.json`，Linux 使用 `data/server-ubuntu.json`。复制项目到其他目录后不会使用旧目录的记录。命令行的 `--server`、环境变量 `XCPC_BOARD_URL` 优先于对应系统的启动记录。后台启动、自定义端口和 WSL 网络设置见 [启动方式与 Ubuntu / WSL 手册](UBUNTU.md)。
 
 - [比赛数据导入](IMPORT.md)介绍 XCPCIO、RankLand / SRK、CCPC 外榜和 DOMjudge Event Feed。
 - [提交与源码查看](SUBMIT.md)介绍命令行安装与提交、语言、局域网转发和 QOJ 同步恢复。
@@ -114,7 +122,7 @@ Windows 的实际端口和进程信息保存在本机 `data/server-windows.json`
 
 | 路径 | 用途 |
 | --- | --- |
-| `server.py`、`server_runtime.py`、`contest_formats.py`、`stable_clock.py` | 本地服务、启动端口发现、比赛数据适配和校时 |
+| `server.py`、`server_runtime.py`、`ubuntu_launcher.py`、`contest_formats.py`、`stable_clock.py` | 本地服务、启停与端口发现、比赛数据适配和校时 |
 | `static/` | 榜单页面 |
 | `qoj-bridge/` | Chrome、Edge 和 Chromium 的 QOJ 扩展 |
 | `submit.py`、`install-submit.py` 与对应启动入口 | 主机命令行提交及可选命令安装 |
@@ -123,4 +131,4 @@ Windows 的实际端口和进程信息保存在本机 `data/server-windows.json`
 
 例如，运行 `node tests/verify-scoring.cjs` 检查计分规则，运行 `node tests/verify-vp-start.cjs` 检查 VP 起点识别。新增的 Python 检查分别为 `python tests/verify-download-sources.py`、`python tests/verify-cli-submit.py` 和 `python tests/verify-submit-install.py`；Ubuntu 使用 `python3`。安装检查仅操作临时用户目录，提交检查使用模拟接口。日常使用榜单只需 Python 和浏览器。
 
-`node tests/verify-qoj-background.cjs` 检查扩展跟随主机端口；`python tests/verify-server-runtime.py` 检查端口选择和启动记录。Windows 还可运行 `python tests/verify-windows-silent.py`，在临时项目中检查两种 PowerShell 的启动、停止和重复启动。
+`node tests/verify-qoj-background.cjs` 检查扩展跟随主机端口；`python tests/verify-server-runtime.py` 检查端口选择和启动记录。Windows 还可运行 `python tests/verify-windows-silent.py`，在临时项目中检查两种 PowerShell 的启停；Linux 使用 `python3 tests/verify-ubuntu-launcher.py` 检查并发启动、备用端口及前台退出。Submit 的回执显示、后台解析和发送检查位于 `tests/verify-submit-display.cjs`、`tests/verify-qoj-background-parser.cjs`、`tests/verify-qoj-submit-performance.cjs` 和 `tests/verify-submit-priority.py`，均使用模拟数据。

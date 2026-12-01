@@ -7,12 +7,16 @@ import sys
 
 ROOT = Path(__file__).resolve().parent
 RECORD_NAME = "server-windows.json"
+LINUX_RECORD_NAME = "server-ubuntu.json"
 
 
-def launch_record(root=ROOT):
+def launch_record(root=ROOT, platform="win32"):
     root = Path(root).resolve()
+    filename = RECORD_NAME if platform == "win32" else LINUX_RECORD_NAME if platform == "linux" else None
+    if filename is None:
+        return None
     try:
-        value = json.loads((root / "data" / RECORD_NAME).read_text(encoding="utf-8-sig"))
+        value = json.loads((root / "data" / filename).read_text(encoding="utf-8-sig"))
         if (not isinstance(value, dict) or Path(value.get("project_root", "")).resolve() != root
                 or type(value.get("port")) is not int or not 0 < value["port"] < 65536
                 or type(value.get("process_id")) is not int or value["process_id"] <= 0):
@@ -26,7 +30,7 @@ def default_server_url(root=ROOT, platform=None, environment=None):
     environment = os.environ if environment is None else environment
     if "XCPC_BOARD_URL" in environment:
         return environment["XCPC_BOARD_URL"]
-    record = launch_record(root) if (platform or sys.platform) == "win32" else None
+    record = launch_record(root, platform or sys.platform)
     return f"http://127.0.0.1:{record['port'] if record else 8770}"
 
 
@@ -40,6 +44,8 @@ def available_port(requested, automatic=False):
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
                 if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                     probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                else:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 probe.bind(("0.0.0.0", port))
             return port
         except OSError as error:
@@ -50,7 +56,7 @@ def available_port(requested, automatic=False):
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             probe.bind(("0.0.0.0", 0))
             return probe.getsockname()[1]
-    raise RuntimeError(f"Port {requested} is unavailable (occupied or reserved by Windows): {last_error}")
+    raise RuntimeError(f"Port {requested} is unavailable (occupied or restricted by the system): {last_error}")
 
 
 if __name__ == "__main__":

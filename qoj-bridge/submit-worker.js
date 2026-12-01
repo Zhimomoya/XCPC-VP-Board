@@ -1,16 +1,46 @@
 /* Submit only on an explicit request; QOJ is contacted by background fetch. */
 if(typeof importScripts==='function')importScripts('submit-parser.js');
 const qojSubmitForms=new Map();
+const qojProblemMaps=new Map(),qojRelayForms=new Map();
+const submitClock=()=>globalThis.performance?.now?.()??Date.now();
+const freshSubmitForm=form=>form&&submitClock()-form.opened_at>=0&&submitClock()-form.opened_at<30000;
+function trimSubmitCache(cache,max=32){
+  while(cache.size>max)cache.delete(cache.keys().next().value);
+}
 function qojHost(sender){
   const page=new URL(sender.url||sender.tab?.url||'');
   if(page.protocol!=='http:'||!['127.0.0.1','localhost'].includes(page.hostname)||!sender.tab?.id)throw Error('Submit 只接受主机页面操作');
   return{origin:page.origin,tabId:sender.tab.id};
 }
+let qojParserReady=null;
+async function parseQojOffscreen(action,data){
+  if(!qojParserReady)qojParserReady=(async()=>{
+    if(await chrome.offscreen.hasDocument?.())return;
+    const url=chrome.runtime.getURL('submit-parser.html');
+    const existing=await chrome.runtime.getContexts?.({contextTypes:['OFFSCREEN_DOCUMENT'],documentUrls:[url]});
+    if(existing?.length)return;
+    await chrome.offscreen.createDocument({url:'submit-parser.html',reasons:['DOM_PARSER'],
+      justification:'Parse QOJ forms and receipts without blocking or waking the scoreboard page.'});
+  })().catch(error=>{qojParserReady=null;throw error});
+  await qojParserReady;
+  let timer;
+  try{
+    const result=await Promise.race([chrome.runtime.sendMessage({type:'VP_PARSE_QOJ',action,data:{...data,host_origin:undefined}}),
+      new Promise((resolve,reject)=>{timer=setTimeout(()=>reject(Error('Background parser did not respond')),3000)})]);
+    if(!result?.parsed)throw Error('Background parser unavailable');
+    return result.parsed;
+  }catch(error){qojParserReady=null;throw error}
+  finally{clearTimeout(timer)}
+}
 async function parseQojInHost(host,action,data){
   const tab=await chrome.tabs.get(host.tabId);
   if(new URL(tab.url).origin!==host.origin)throw Error('主机页面已切换，请重新打开 Submit');
-  const result=await chrome.scripting.executeScript({target:{tabId:host.tabId},func:qojSubmitPage,args:[action,{...data,host_origin:host.origin}]});
-  const value=result[0]?.result;
+  let value;
+  if(chrome.offscreen?.createDocument)value=await parseQojOffscreen(action,data).catch(()=>null);
+  if(!value){
+    const result=await chrome.scripting.executeScript({target:{tabId:host.tabId},func:qojSubmitPage,args:[action,{...data,host_origin:host.origin}]});
+    value=result[0]?.result;
+  }
   if(!value)throw Error('主机页面无法读取 QOJ 响应，请刷新榜单页面');
   if(value.error)throw Error(value.error);
   return value;
@@ -24,7 +54,7 @@ async function fetchQojHtml(url,options={}){
   const challengeHeader=response.headers.get('cf-mitigated')==='challenge';
   let html='';
   try{
-    if(!challengeHeader){
+    if(!challengeHeader&&!redirectId){
       if(Number(response.headers.get('Content-Length')||0)>5000000)throw Error('QOJ 页面内容过大');
       html=await response.text();if(html.length>5000000)throw Error('QOJ 页面内容过大');
     }
@@ -40,7 +70,7 @@ async function inspectQojProblem(baseUrl,contestId,problemId,host){
   const parsed=await parseQojInHost(host,'inspect',{...await fetchQojHtml(url,{fresh:true,networkOnly:true}),pathname});
   if(!parsed.ready)throw Error('未读取到 QOJ 提交表单，请检查登录或题目提交权限');
   // Tokens and native field names stay in the extension, never in page/relay replies.
-  return{pathname,url,parsed,info:{ready:true,handle:parsed.handle,languages:parsed.languages,selected:parsed.selected}};
+  return{pathname,url,parsed,opened_at:submitClock(),info:{ready:true,handle:parsed.handle,languages:parsed.languages,selected:parsed.selected}};
 }
 async function readQojSubmitForm(baseUrl,contestId,host,{problem_id,problem}){
   let timer;
@@ -49,11 +79,18 @@ async function readQojSubmitForm(baseUrl,contestId,host,{problem_id,problem}){
     if(!problemId){
       const label=String(problem||'').trim().toUpperCase();
       if(!/^[A-Z][A-Z0-9]?$/.test(label))throw Error('请选择有效的比赛题目');
-      const mapped=await parseQojInHost(host,'problem',{...await fetchQojHtml(baseUrl.href,{fresh:true,networkOnly:true}),label});
-      problemId=mapped.problem_id;
+      const key=baseUrl.href,entry=qojProblemMaps.get(key);
+      let mapped=entry&&submitClock()-entry.at<120000?entry.problems:null;
+      if(!mapped||!mapped[label]){
+        const opened=await parseQojInHost(host,'problem',{...await fetchQojHtml(baseUrl.href,{fresh:true,networkOnly:true}),label});
+        mapped=opened.problems||{[label]:opened.problem_id};
+        qojProblemMaps.set(key,{at:submitClock(),problems:mapped});trimSubmitCache(qojProblemMaps);
+      }
+      problemId=mapped[label];
       if(!problemId)throw Error('未找到该题的 QOJ 对应题号，请检查比赛地址和登录状态');
     }
-    return{...await inspectQojProblem(baseUrl,contestId,problemId,host),problemId:String(problemId)};
+    try{return{...await inspectQojProblem(baseUrl,contestId,problemId,host),problemId:String(problemId)}}
+    catch(error){qojProblemMaps.delete(baseUrl.href);throw error}
   })();
   try{
     return await Promise.race([reading,new Promise((resolve,reject)=>{
@@ -72,11 +109,14 @@ async function sendQojSolution(baseUrl,contestId,problemId,host,data,beforeSend,
   let listUrl,receipt,target,fields;
   try{
     if(typeof data.source!=='string'||new TextEncoder().encode(data.source).length>262144||!data.source.trim()||!/^[-a-f0-9]{32,36}$/.test(data.request_id||''))throw Error('源码或提交请求无效');
-    const opened=prepared||await inspectQojProblem(baseUrl,contestId,problemId,host),info=opened.parsed;
+    const opened=freshSubmitForm(prepared)&&prepared.pathname===`/contest/${contestId}/problem/${problemId}`?
+      prepared:await inspectQojProblem(baseUrl,contestId,problemId,host),info=opened.parsed;
     if(info.handle!==data.handle)throw Error('QOJ 登录账号已变化，请重新打开 Submit');
     if(!info.languages.some(language=>language.value===data.language))throw Error('QOJ 不支持所选语言');
     listUrl=baseUrl.origin+`/contest/${contestId}/submissions`;
-    const before=await parseQojInHost(host,'list',await fetchQojHtml(listUrl,{fresh:true}));
+    // This must remain a fresh authenticated request even when the form is reused:
+    // another browser tab may have changed the QOJ account since selection.
+    const before=await parseQojInHost(host,'list',await fetchQojHtml(listUrl,{fresh:true,networkOnly:true}));
     if(before.handle!==data.handle)throw Error('QOJ 登录账号已变化或无法确认，请重新打开 Submit');
     receipt={previous:before.ids,handle:data.handle,problem_id:String(problemId)};
     target=info.target;
@@ -228,19 +268,26 @@ async function storeSubmitReceipt(base,sessionId,requestId,outcome,relay={}){
   const id='submit-'+requestId,key=`submitReceipt:${base}:${sessionId}:${id}`;
   await chrome.storage.local.set({[key]:{base,session_id:sessionId,id,...outcome,...relay}});
   void flushSubmitReceipts();
+  if(outcome.outcome==='accepted'){
+    globalThis.xcpcKickQojSync?.();
+    if(chrome.tabs?.query)void chrome.tabs.query({}).then(tabs=>Promise.allSettled(tabs.filter(tab=>{
+      try{return new URL(tab.url).origin===base}catch{return false}
+    }).map(tab=>chrome.tabs.sendMessage(tab.id,{type:'VP_QOJ_SUBMITTED',session_id:sessionId,qoj_id:outcome.qoj_id})))).catch(()=>{});
+  }
 }
 
 const qojRelayPumps=new Map();
-async function processRemoteSubmissions(sender){
+async function processRemoteSubmissionLane(sender,lane){
   const host=qojHost(sender);
   void flushSubmitReceipts();
-  if(qojRelayPumps.has(host.origin))return{};
+  const pumpKey=host.origin+':'+lane;
+  if(qojRelayPumps.has(pumpKey))return{};
   const pending=(async()=>{
     const relayPost=async(action,body)=>{
       const response=await fetch(host.origin+'/api/submit-relay/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(10000)});
       const value=await response.json();if(!response.ok)throw Error(value.error||'主机连接中断');return value;
     };
-    const {job}=await relayPost('claim',{});if(!job)return{};
+    const {job}=await relayPost('claim',{lane});if(!job)return{};
     const receipt={relay_job_id:job.id,relay_claim:job.claim};
     let begun=false,value;
     try{
@@ -250,19 +297,22 @@ async function processRemoteSubmissions(sender){
         value={source_details:await readQojSource(new URL('/submission/'+job.qoj_id,url).href,host)};
       }else if(job.action==='inspect'){
         const opened=await readQojSubmitForm(url,contestId,host,{problem:job.problem});
+        qojRelayForms.set(`${host.origin}:${job.session.session_id}:${job.id}`,opened);trimSubmitCache(qojRelayForms);
         value={info:{...opened.info,problem_id:opened.problemId}};
       }else if(job.action==='rejudge'){
         value=await rejudgeQojSolution(url,contestId,job,host,async identity=>{
           const gate=await relayPost('begin',{...receipt,...identity});begun=true;return gate;
         });
       }else{
+        const formKey=`${host.origin}:${job.session.session_id}:${job.inspect_id}`;
+        const prepared=qojRelayForms.get(formKey);qojRelayForms.delete(formKey);
         value=await sendQojSolution(url,contestId,problemId,host,{
           request_id:job.id,source:job.source,language:job.language,handle:job.handle,
         },async identity=>{
           // Cancellation, expiration and contest/permission changes are checked
           // by this one-time server gate immediately before the QOJ code POST.
           const gate=await relayPost('begin',{...receipt,...identity});begun=true;return gate;
-        });
+        },prepared);
       }
     }catch(error){value={outcome:begun?'uncertain':'failed',message:(job.action==='source'?'源码读取失败：':begun?'提交回执未确认，请先检查 QOJ。 ':'代码未发送：')+String(error.message).slice(0,250)}}
     if(job.action==='source'){
@@ -272,8 +322,13 @@ async function processRemoteSubmissions(sender){
     }
     await storeSubmitReceipt(host.origin,job.session.session_id,job.id,value,receipt);
     return{};
-  })().finally(()=>qojRelayPumps.delete(host.origin));
-  qojRelayPumps.set(host.origin,pending);return pending;
+  })().finally(()=>qojRelayPumps.delete(pumpKey));
+  qojRelayPumps.set(pumpKey,pending);return pending;
+}
+async function processRemoteSubmissions(sender){
+  // A slow source/form GET must not hold a ready code submission in the queue.
+  await Promise.allSettled(['send','read'].map(lane=>processRemoteSubmissionLane(sender,lane)));
+  return{};
 }
 function qojContestUrl(value){
   const url=new URL(value),match=url.pathname.match(/^\/contest\/(\d+)\/?$/);
@@ -306,23 +361,25 @@ async function handleQojSubmit(message,sender){
     if(current.submission_window&&!current.submission_window.can_submit)throw Error(current.submission_window.reason);
     const opened=await readQojSubmitForm(url,contestId,host,payload),key=crypto.randomUUID();
     if((globalThis.performance?.now?.()??Date.now())-started>24000)throw Error('QOJ 提交表单读取超时，代码未发送，请重新读取');
-    qojSubmitForms.set(key,{tabId:host.tabId,base:host.origin,session_id:session.session_id,problem_id:opened.problemId,handle:opened.info.handle,requests:new Map()});
+    for(const [oldKey,old] of qojSubmitForms)if(submitClock()-old.created_at>900000)qojSubmitForms.delete(oldKey);
+    qojSubmitForms.set(key,{tabId:host.tabId,base:host.origin,session_id:session.session_id,problem_id:opened.problemId,handle:opened.info.handle,prepared:opened,created_at:submitClock(),requests:new Map()});
     return{...opened.info,form_key:key};
   }
   const form=qojSubmitForms.get(payload.form_key);
   if(!form||form.base!==host.origin||form.tabId!==host.tabId||form.session_id!==session.session_id)throw Error('QOJ 表单已失效，请重新选择题目');
   if(form.requests.has(payload.request_id))return form.requests.get(payload.request_id);
+  if(form.requests.size)throw Error('本次表单已经用于提交，请重新打开 Submit');
+  const prepared=form.prepared;form.prepared=null;
   const pending=(async()=>{
     const value=current.submission_window&&!current.submission_window.can_submit?
       {outcome:'failed',message:current.submission_window.reason+'，代码未发送'}:
       await sendQojSolution(url,contestId,form.problem_id,host,{...payload,handle:form.handle},async identity=>{
-        const latest=(await readSession()).session;
-        if(latest?.session_id!==session.session_id||latest.qoj_url!==session.qoj_url||qojSubmitForms.get(payload.form_key)!==form)throw Error('比赛或提交选择已变化，代码尚未发送');
+        if(qojSubmitForms.get(payload.form_key)!==form)throw Error('提交选择已变化，代码尚未发送');
         const response=await fetch(host.origin+'/api/submit/begin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({session_id:session.session_id,id:'submit-'+payload.request_id,...identity}),signal:AbortSignal.timeout(15000)});
         const gate=await response.json();
         if(!response.ok)throw Error(response.status===404?'榜单服务需要更新，请重启 server.py 后刷新网页':gate.error||'提交已取消，代码未发送');
         return gate;
-      });
+      },prepared);
     // Persist only the acknowledgement. Recovery never repeats the code POST.
     await storeSubmitReceipt(host.origin,session.session_id,payload.request_id,value);
     return value;

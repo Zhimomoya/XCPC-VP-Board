@@ -1273,7 +1273,7 @@ def queue_lan_submit(body, local=False, cli=False):
             language = str(body.get("qoj_language") or "")
             if not any(option["value"] == language for option in info.get("languages", [])):
                 raise ValueError("主机 QOJ 不支持所选语言")
-            job.update({"language": language, "handle": info["handle"], "problem_id": info["problem_id"]})
+            job.update({"language": language, "handle": info["handle"], "problem_id": info["problem_id"], "inspect_id": form["id"]})
             row = prepare_submission(body)["submission"]
             row["status"] = "queued"
             rows = read_json(SUBMISSION_FILE, [])
@@ -1293,16 +1293,20 @@ def cancel_lan_submit(body):
         return public_lan_submit_job(job)
 
 
-def claim_lan_submit():
+def claim_lan_submit(lane="all"):
+    if lane not in ("all", "send", "read"):
+        raise ValueError("无效的转发队列")
     with STATE_LOCK:
         jobs = expire_lan_submit_jobs()
-        pending = sorted((job for job in jobs if job["status"] == "queued"), key=lambda job: job["created_at_ms"])
+        pending = sorted((job for job in jobs if job["status"] == "queued"
+                          and (lane == "all" or (job["action"] in ("send", "rejudge")) == (lane == "send"))),
+                         key=lambda job: (job["action"] not in ("send", "rejudge"), job["action"] == "source", job["created_at_ms"]))
         if not pending:
             return {"job": None}
         job = pending[0]
         job.update({"status": "claimed", "claim": secrets.token_hex(16), "claimed_at_ms": now_ms()})
         save_lan_submit_job(job)
-        task = {key: job[key] for key in ("id", "action", "claim", "problem", "language", "handle", "problem_id", "submission_id", "qoj_id") if key in job}
+        task = {key: job[key] for key in ("id", "action", "claim", "problem", "language", "handle", "problem_id", "submission_id", "qoj_id", "inspect_id") if key in job}
         task["session"] = session()
         if job["action"] == "send":
             task["source"] = get_submission_details(job["session_id"], "submit-" + job["id"], prefer_original=True)["details"].get("source", "")
@@ -1762,7 +1766,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path in ("/api/submit-relay/claim", "/api/submit-relay/begin", "/api/submit-relay/finish"):
                 if not self._local_client():
                     raise PermissionError("只有主机扩展可处理转发")
-                action = {"/api/submit-relay/claim": lambda body: claim_lan_submit(),
+                action = {"/api/submit-relay/claim": lambda body: claim_lan_submit(body.get("lane", "all")),
                           "/api/submit-relay/begin": begin_lan_submit, "/api/submit-relay/finish": finish_lan_submit}[self.path]
                 return self._json(action(body))
             if self.path == "/api/submit-relay/status":
