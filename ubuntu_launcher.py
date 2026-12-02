@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,35 @@ from server_runtime import available_port, launch_record, LINUX_RECORD_NAME
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+SCRIPT_NAMES = ("start-ubuntu.sh", "start-silent.sh", "stop-silent.sh", "install-submit.sh", "submit",
+                "verify-ubuntu-runtime.sh")
+
+
+def repair_script_permissions(root=ROOT, report=False):
+    """Repair known entry points after ZIP/Windows copies without changing data."""
+    changed, blocked = [], []
+    for name in SCRIPT_NAMES:
+        path = root / name
+        if not path.exists():
+            continue
+        try:
+            # Do not chmod a symlink target outside the selected checkout.
+            if path.is_symlink() or not path.is_file():
+                raise OSError("不是普通脚本文件")
+            mode = stat.S_IMODE(path.stat().st_mode)
+            if not mode & stat.S_IXUSR:
+                path.chmod(mode | stat.S_IXUSR)
+                changed.append(name)
+            if not os.access(path, os.X_OK):
+                raise OSError("文件系统仍不允许直接执行")
+        except OSError as error:
+            blocked.append(f"{name}: {error}")
+    if report:
+        print("已修复脚本执行权限：" + ", ".join(changed) if changed else "脚本执行权限检查完成。")
+    if blocked:
+        print("部分脚本无法设置执行权限：" + "；".join(blocked), file=sys.stderr)
+        print("仍可使用 python3 ubuntu_launcher.py start --background 启动，或用 stop 停止；无需 sudo。", file=sys.stderr)
+    return not blocked
 
 
 def identity(port):
@@ -224,10 +254,15 @@ def main():
     shutdown = commands.add_parser("stop")
     shutdown.add_argument("stop_port", nargs="?", type=port_number)
     shutdown.add_argument("--port", type=port_number)
+    commands.add_parser("fix-permissions", help="修复本项目已知脚本的执行权限，不启动服务")
     args = parser.parse_args()
     if not sys.platform.startswith("linux"):
         parser.error("此启动器仅适用于 Linux / WSL；Windows 请使用 start-silent.ps1。")
     try:
+        if args.action == "fix-permissions":
+            return 0 if repair_script_permissions(report=True) else 1
+        if args.action == "start":
+            repair_script_permissions()
         return start(args) if args.action == "start" else stop(args)
     except KeyboardInterrupt:
         return 130

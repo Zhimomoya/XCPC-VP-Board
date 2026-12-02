@@ -101,6 +101,21 @@ def verdict(value, field):
     return STATUS[key]
 
 
+def boolean_flag(value):
+    """Old exports use 0/1 or strings instead of JSON booleans."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value in ("true", "1"):
+            return True
+        if value in ("false", "0"):
+            return False
+    return None
+
+
 def normalize_xcpcio(raw, allow_empty_teams=False):
     if not isinstance(raw, dict) or not isinstance(raw.get("config"), dict):
         raise ValueError("XCPCIO 数据缺少 config.json")
@@ -175,9 +190,9 @@ def normalize_xcpcio(raw, allow_empty_teams=False):
         if not isinstance(groups, list) or any(not isinstance(g, str) for g in groups):
             raise ValueError(f"队伍 {tid} 的 group 必须是字符串数组")
         groups = list(dict.fromkeys(groups))
-        if team.get("official") is False or team.get("unofficial") is True:
-            groups = [g for g in groups if g != "official"] + ["unofficial"]
-        elif team.get("official") is True and "official" not in groups:
+        if "unofficial" in groups or boolean_flag(team.get("official")) is False or boolean_flag(team.get("unofficial")) is True:
+            groups = [g for g in groups if g not in ("official", "unofficial")] + ["unofficial"]
+        elif boolean_flag(team.get("official")) is True and "official" not in groups:
             groups.append("official")
         teams.append({**team, "id": tid, "name": text(team.get("name", team.get("team_name"))) or tid,
                       "organization": text(team.get("organization")), "group": groups})
@@ -200,7 +215,7 @@ def normalize_xcpcio(raw, allow_empty_teams=False):
             raise ValueError(f"提交 {rid} 引用了不存在的队伍或题目：{tid} / {pid}")
         normalized_runs.append({**run, "id": rid, "team_id": tid, "problem_id": pid,
                                 "timestamp": number(run.get("timestamp"), f"提交 {rid} timestamp") * UNITS[unit],
-                                "status": "IGNORED" if run.get("is_ignore") is True else verdict(run.get("status"), f"提交 {rid}")})
+                                "status": "IGNORED" if boolean_flag(run.get("is_ignore")) is True else verdict(run.get("status"), f"提交 {rid}")})
     if jury_records:
         config["replay_warnings"] = [f"忽略 {jury_records} 条不属于参赛队伍的裁判账号提交。"]
     result = {"config": config, "team": teams, "run": normalized_runs}

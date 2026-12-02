@@ -96,7 +96,7 @@ const formatBeijing=value=>beijingDateTime.format(new Date(value));
 const formatBeijingTime=value=>beijingTime.format(new Date(value));
 const contestMinute=seconds=>Math.max(0,Math.floor(seconds/60));
 const formatClock=seconds=>{const minutes=contestMinute(seconds);return `${String(Math.floor(minutes/60)).padStart(2,'0')}:${String(minutes%60).padStart(2,'0')}`};
-const statusType=value=>{const s=String(value||'').toUpperCase();if(['CORRECT','AC','ACCEPTED'].includes(s))return'correct';if(['PENDING','JUDGING','WAITING','PREPARING','RUNNING','COMPILING','SUBMITTED','FROZEN'].includes(s))return'pending';if(['CE','COMPILE_ERROR','COMPILATION_ERROR'].includes(s))return'compile_error';if(['IGNORED','SYSTEM_ERROR','TOO_LATE','SKIPPED','CANCELED','CANCELLED','JUDGEMENT_FAILED','CONFIGURATION_ERROR','FILE_ERROR','QUEUED','SENDING','AWAITING_SYNC','SEND_UNCERTAIN','SEND_FAILED','SEND_CANCELLED'].includes(s))return'ignored';return'incorrect'};
+const statusType=value=>{const s=String(value||'').trim().toUpperCase().replace(/[ -]/g,'_');if(['CORRECT','AC','ACCEPTED','FB','YES'].includes(s))return'correct';if(['?','PENDING','JUDGING','WAITING','PREPARING','RUNNING','COMPILING','SUBMITTED','FROZEN'].includes(s))return'pending';if(['CE','COMPILE_ERROR','COMPILATION_ERROR'].includes(s))return'compile_error';if(['IGNORED','SYSTEM_ERROR','UKE','TOO_LATE','SKIPPED','CANCELED','CANCELLED','JUDGEMENT_FAILED','CONFIGURATION_ERROR','FILE_ERROR','QUEUED','SENDING','AWAITING_SYNC','SEND_UNCERTAIN','SEND_FAILED','SEND_CANCELLED'].includes(s))return'ignored';return'incorrect'};
 const nameOf=value=>value&&typeof value==='object'?(value.texts?.['zh-CN']||value['zh-CN']||value.fallback||value.texts?.en||value.en||Object.values(value.texts||{})[0]||''):String(value??'');
 const hash=value=>{let h=2166136261;for(const c of String(value)){h^=c.charCodeAt(0);h=Math.imul(h,16777619)}return h>>>0};
 const sourceUrl=path=>`https://board-data.xcpcio.com/data/${path}/config.json`;
@@ -105,14 +105,33 @@ const sortRuns=runs=>runs.sort(compareRuns);
 const compareScores=(a,b)=>b.solved-a.solved||a.penalty-b.penalty||a.lastAccepted-b.lastAccepted;
 const compareRows=(a,b)=>a.sortorder-b.sortorder||compareScores(a,b)||a.name.localeCompare(b.name);
 
+function booleanFlag(value){
+  if(value===true||value===1)return true;
+  if(value===false||value===0)return false;
+  if(typeof value==='string'){
+    const text=value.trim().toLowerCase();
+    if(['true','1'].includes(text))return true;
+    if(['false','0'].includes(text))return false;
+  }
+  return null;
+}
+function teamGroups(team){
+  const groups=[...new Set(Array.isArray(team.group)?team.group:[])];
+  if(groups.includes('unofficial')||booleanFlag(team.official)===false||booleanFlag(team.unofficial)===true){
+    return[...groups.filter(group=>group!=='official'&&group!=='unofficial'),'unofficial'];
+  }
+  if(booleanFlag(team.official)===true&&!groups.includes('official'))groups.push('official');
+  return groups;
+}
 function normalize(raw,contestPath=''){
   const config=raw.config;
   const problems=(config.problems||[]).map((p,i)=>({id:String(p.id??i),label:String(p.label??String.fromCharCode(65+i)),badge:p.balloon_color||{}}));
   const entries=value=>Array.isArray(value)?value.map((v,i)=>[String(i),v]):Object.entries(value||{});
   const organizations=new Map(entries(raw.organizations).map(([id,o])=>[String(o.id??o.organization_id??id),nameOf(o.name)]));
-  const teams=entries(raw.team).map(([id,t])=>({id:String(t.id??t.team_id??id),name:nameOf(t.name??t.team_name),organization:nameOf(t.organization||organizations.get(String(t.organization_id))||t.organization_id||''),group:t.official===false||t.unofficial===true?[...(t.group||[]).filter(g=>g!=='official'),'unofficial']:t.group||[],sortorder:Number(t.sortorder||0)}));
-  const divisor={second:1,millisecond:1000,microsecond:1000000,nanosecond:1000000000}[config.options?.submission_timestamp_unit]||1;
-  const runs=entries(raw.run).map(([id,r])=>({id:String(r.id??r.submission_id??id),team:String(r.team_id),problem:String(r.problem_id),time:Number(r.timestamp)/divisor,status:r.is_ignore?'ignored':statusType(r.status)})).filter(r=>Number.isFinite(r.time)&&r.time>=0&&r.status!=='ignored');
+  const teams=entries(raw.team).map(([id,t])=>({id:String(t.id??t.team_id??id),name:nameOf(t.name??t.team_name),organization:nameOf(t.organization||organizations.get(String(t.organization_id))||t.organization_id||''),group:teamGroups(t),sortorder:Number(t.sortorder||0)}));
+  const unit=config.options?.submission_timestamp_unit,divisor={second:1,s:1,millisecond:1000,ms:1000,microsecond:1000000,nanosecond:1000000000}[unit]??1;
+  const scale={min:60,h:3600,d:86400}[unit]??1;
+  const runs=entries(raw.run).map(([id,r])=>({id:String(r.id??r.submission_id??id),team:String(r.team_id),problem:String(r.problem_id),time:Number(r.timestamp)/divisor*scale,status:booleanFlag(r.is_ignore)===true?'ignored':statusType(r.status)})).filter(r=>Number.isFinite(r.time)&&r.time>=0&&r.status!=='ignored');
   const duration=(Number(config.end_time)-Number(config.start_time))/(Number(config.start_time)>1e11?1000:1)||18000;
   const data={config,problems,teams,runs:sortRuns(runs),duration,penalty:Number(config.penalty??1200)};
   const awards=resolveMedals(data,contestPath);
@@ -1738,7 +1757,7 @@ async function refreshDebugTime(){
 const calculationFunctions={statusType,contestMinute,compareRuns,sortRuns,compareScores,compareRows,submissionContestTime,isLocalSendAttempt,
   ownRuns,addAcceptedPenalty,mergeRuns,replayScores,compute,medalGroupForTeam,projectedOfficialRank,
   median,quantile,medalGroups,medalCutoffs,problemAwardTiers,scoreBetter,buildRankTrajectory,buildContestAnalysis,
-  nameOf,hash,normalize,resolveMedals,adjustedRunSteps,adjustedRuns,packRunColumns,packStandingsRows};
+  nameOf,hash,booleanFlag,teamGroups,normalize,resolveMedals,adjustedRunSteps,adjustedRuns,packRunColumns,packStandingsRows};
 $('catalogSearch').oninput=renderCatalog;
 $('contestImportFiles').onchange=()=>{contestImportUi.payload=null;contestImportUi.preview=null;$('contestImportPreview').classList.add('hidden');$('contestImportStatus').textContent='';renderContestImport();if($('contestImportFiles').files.length)void checkContestImport()};
 $('contestImportCheck').onclick=checkContestImport;

@@ -36,7 +36,9 @@
 
 - 队伍、提交、学校记录是数组，或按 ID 索引的对象。
 - `id` / `team_id`、`name` / `team_name`、`submission_id`，以及多语言名称。
-- 秒、毫秒、微秒、纳秒形式的提交相对时间。
+- 秒、毫秒、微秒、纳秒，以及 `s`、`ms`、`min`、`h`、`d` 等单位形式的提交相对时间。
+- 正式／打星身份的 `official`、`unofficial` 字段支持布尔值、数字 `0` / `1` 和字符串 `true` / `false` / `0` / `1`。打星身份优先，保留女队、高职等其他标签；不依据队名猜测身份。
+- `is_ignore` 支持同样的布尔编码，字符串 `"false"` 不会被当作真值。判题结果兼容 `FB`、`YES`、`?`、`UKE` 等别名及空格、连字符分隔。
 - 秒或毫秒 Unix 时间戳、带时区的 ISO 开始/结束时间。
 - `problems` 和旧版 `problem_id` / `balloon_color` 结构。
 - `official` / `unofficial` 标识、忽略提交、待判/封榜状态。

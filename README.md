@@ -28,6 +28,8 @@ XCPC Board 是给 ICPC / CCPC 队伍做 VP（虚拟参赛）的本地榜单。�
 bash start-ubuntu.sh
 ```
 
+通过 Windows 或 ZIP 复制后缺少执行权限时，仍可使用上述 `bash` 命令。首次启动会修复本项目已知入口的当前用户执行权限；也可单独运行 `python3 ubuntu_launcher.py fix-permissions`。直接执行和换行问题见 [脚本权限说明](UBUNTU.md#脚本执行权限与复制后的修复)。
+
 Ubuntu 启动脚本也会优先尝试 8770，不可用时自动换端口，并显示实际地址至少 5 秒。重复启动会复用本项目已有服务。实际端口保存在 `data/server-ubuntu.json`，与 Windows 的记录独立；`bash stop-silent.sh` 和主机 `submit` 会自动读取。
 
 ### 3. 打开榜单并连接扩展
@@ -43,6 +45,8 @@ Ubuntu 启动脚本也会优先尝试 8770，不可用时自动换端口，并�
 第一次使用也可以先熟悉导入流程。在「历史比赛」展开 **导入比赛数据**，选择 [示例 JSON](examples/contest-replay.json)，点击 **检查数据 → 导入并选择**。示例是一道题的虚构历史记录。
 
 扩展沿用浏览器当前的 QOJ 登录会话。遇到 QOJ 登录失效或需要交互的安全验证时，请在同一浏览器完成操作。Submit 和源码查看的细节见 [提交与源码查看](SUBMIT.md)。
+
+旧版比赛中的正式／打星队标记支持布尔值、数字及字符串形式，打星身份优先；判题缩写、忽略标记和时间单位也统一兼容。升级后重启服务并刷新页面即可，无需重新下载比赛或重新开赛。
 
 ## 网页 Submit
 
@@ -132,3 +136,5 @@ Windows 的实际端口和进程信息保存在本机 `data/server-windows.json`
 例如，运行 `node tests/verify-scoring.cjs` 检查计分规则，运行 `node tests/verify-vp-start.cjs` 检查 VP 起点识别。新增的 Python 检查分别为 `python tests/verify-download-sources.py`、`python tests/verify-cli-submit.py` 和 `python tests/verify-submit-install.py`；Ubuntu 使用 `python3`。安装检查仅操作临时用户目录，提交检查使用模拟接口。日常使用榜单只需 Python 和浏览器。
 
 `node tests/verify-qoj-background.cjs` 检查扩展跟随主机端口；`python tests/verify-server-runtime.py` 检查端口选择和启动记录。Windows 还可运行 `python tests/verify-windows-silent.py`，在临时项目中检查两种 PowerShell 的启停；Linux 使用 `python3 tests/verify-ubuntu-launcher.py` 检查并发启动、备用端口及前台退出。Submit 的回执显示、后台解析和发送检查位于 `tests/verify-submit-display.cjs`、`tests/verify-qoj-background-parser.cjs`、`tests/verify-qoj-submit-performance.cjs` 和 `tests/verify-submit-priority.py`，均使用模拟数据。
+
+旧格式身份、名次和奖牌检查可运行 `node tests/verify-team-groups.cjs` 及 `python tests/verify-contest-import.py`。Ubuntu 权限专项检查为 `python3 tests/verify-ubuntu-permissions.py`，仅操作临时副本。

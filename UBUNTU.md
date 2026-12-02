@@ -10,6 +10,26 @@
 
 若启用了 UFW，在可信网络上按需放行使用的 TCP 端口。例如默认端口可运行 `sudo ufw allow 8770/tcp`。如果队友仍连不上，确认两台设备可以在同一网络中互访，校园网和公共 Wi-Fi 可能隔离设备。
 
+## 脚本执行权限与复制后的修复
+
+Git 检出会保留 Linux 入口脚本的执行标记。通过 Windows、ZIP 或 U 盘复制时，权限可能丢失；此时可以一直使用 `bash start-ubuntu.sh`、`bash start-silent.sh` 和 `bash stop-silent.sh`，不要求脚本本身可执行。首次启动会给本项目已知入口补齐当前用户的执行权限，不需要 sudo。
+
+也可只修复权限，不启动服务：
+
+```bash
+python3 ubuntu_launcher.py fix-permissions
+./start-silent.sh
+```
+
+如果直接执行出现 `Permission denied`，或复制后出现 `bad interpreter` / `^M`，可使用 Python 入口：
+
+```bash
+python3 ubuntu_launcher.py start --background
+python3 ubuntu_launcher.py stop
+```
+
+前台启动用 `python3 ubuntu_launcher.py start`。只读文件、不可修改权限或禁止执行的分区会显示原因；Python 入口仍需要脚本读取和目录访问权限。修复仅限已知入口，不修改比赛数据，也不会扩大其他用户的权限或更改符号链接的目标。
+
 ## WSL 2
 
 在 Windows PowerShell 运行 `wsl --list --verbose`，确认 Ubuntu 使用 WSL 2。在 Ubuntu 终端进入项目目录，再运行 `python3 server.py`。Windows 磁盘挂载在 `/mnt/` 下，例如 `D:\Projects\XCPC-Board` 对应 `/mnt/d/Projects/XCPC-Board`。

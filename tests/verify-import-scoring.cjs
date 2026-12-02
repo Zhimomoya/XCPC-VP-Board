@@ -31,3 +31,23 @@ state.localContests=[{path:'icpc/49th/official',name:'Local official copy'},{pat
 const merged=catalogItems();assert.equal(merged.length,2);assert.equal(merged[0].name,'Official');assert.equal(merged[1].season_year,2024);
 state.catalog=[];assert.equal(catalogItems().length,2,'imported data disappeared when XCPCIO was unavailable');
 console.log('PASS: keyed records, stable IDs/names/organizations, all time units, ignored/starred rows, three penalty policies, zero freeze, Analysis parity and XCPCIO-first catalog merge.');
+
+for(const[unit,time]of[['second',120.123],['s',120.123],['millisecond',120123],['ms',120123],['microsecond',120123000],['nanosecond',120123000000],['min',120.123/60],['h',120.123/3600],['d',120.123/86400]]){
+  const input={...raw,config:{...raw.config,options:{submission_timestamp_unit:unit}},run:[{id:'ac',team_id:'t',problem_id:'p',timestamp:time,status:'AC'}]};
+  const normalized=normalize(input);
+  assert(Math.abs(normalized.runs[0].time-120.123)<1e-8,unit+' was parsed with the wrong scale');
+  assert.equal(compute(normalized,normalized.runs,[],session,18000,true).ordered.find(r=>r.id==='t').penalty,2,unit+' scored incorrectly');
+}
+for(const[value,ignored]of[[true,true],[1,true],['1',true],[' TRUE ',true],[false,false],[0,false],['0',false],['false',false],[null,false]]){
+  const input={...raw,config:{...raw.config,options:{submission_timestamp_unit:'second'}},run:[{id:'ac',team_id:'t',problem_id:'p',timestamp:120,status:'AC',is_ignore:value}]};
+  const normalized=normalize(input),row=compute(normalized,normalized.runs,[],session,18000,true).ordered.find(r=>r.id==='t');
+  assert.equal(normalized.runs.length,ignored?0:1,'ignore flag '+String(value));
+  assert.equal(row.solved,ignored?0:1,'ignore flag changed score '+String(value));
+}
+for(const[status,kind]of[['FB','correct'],['YES','correct'],['?','pending'],['UKE','ignored'],[' accepted ','correct'],['compile-error','compile_error'],['too late','ignored']]){
+  const input={...raw,config:{...raw.config,options:{submission_timestamp_unit:'second'}},run:[{id:'ac',team_id:'t',problem_id:'p',timestamp:120,status}]};
+  const normalized=normalize(input);
+  assert.equal(normalized.runs.length,kind==='ignored'?0:1,status);
+  if(kind!=='ignored')assert.equal(normalized.runs[0].status,kind,status);
+}
+console.log('PASS: every supported time-unit spelling, boolean/numeric/string ignore flags, verdict aliases and separator normalization.');

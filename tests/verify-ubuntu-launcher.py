@@ -75,6 +75,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="xcpc ubuntu ") as temporary:
         parent = Path(temporary).resolve()
         folder = folder_copy(parent, "榜单 project with spaces")
+        for name in ("start-ubuntu.sh", "start-silent.sh", "stop-silent.sh"):
+            (folder / name).chmod(0o644)
         failed = folder_copy(parent, "failed fixture")
         foreground = None
         try:
@@ -90,6 +92,10 @@ def main():
                 output = launcher.communicate(timeout=35)[0]
                 assert launcher.returncode == 0, output
             first = record(folder)
+            for name in ("start-ubuntu.sh", "start-silent.sh", "stop-silent.sh"):
+                assert os.access(folder / name, os.X_OK), "first sh launch did not repair " + name
+            direct = subprocess.run([str(folder / "start-silent.sh"), "--help"], capture_output=True, text=True, timeout=10)
+            assert direct.returncode == 0, direct.stdout + direct.stderr
             assert first["port"] == port and first["project_root"] == str(folder)
             assert identity(port)["process_id"] == first["process_id"]
             assert int(target.read_text()) == first["process_id"]
