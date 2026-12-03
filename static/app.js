@@ -100,7 +100,15 @@ const statusType=value=>{const s=String(value||'').trim().toUpperCase().replace(
 const nameOf=value=>value&&typeof value==='object'?(value.texts?.['zh-CN']||value['zh-CN']||value.fallback||value.texts?.en||value.en||Object.values(value.texts||{})[0]||''):String(value??'');
 const hash=value=>{let h=2166136261;for(const c of String(value)){h^=c.charCodeAt(0);h=Math.imul(h,16777619)}return h>>>0};
 const sourceUrl=path=>`https://board-data.xcpcio.com/data/${path}/config.json`;
-const compareRuns=(a,b)=>a.time-b.time||String(a.id).localeCompare(String(b.id));
+const compareRuns=(a,b)=>{
+  if(a.time!==b.time)return a.time-b.time;
+  const left=String(a.sortId??a.id),right=String(b.sortId??b.id);
+  if(a.acceptedFirst&&b.acceptedFirst){
+    if(a.team===b.team&&(a.status==='correct')!==(b.status==='correct'))return a.status==='correct'?-1:1;
+    return left<right?-1:left>right?1:0;
+  }
+  return left.localeCompare(right);
+};
 const sortRuns=runs=>runs.sort(compareRuns);
 const compareScores=(a,b)=>b.solved-a.solved||a.penalty-b.penalty||a.lastAccepted-b.lastAccepted;
 const compareRows=(a,b)=>a.sortorder-b.sortorder||compareScores(a,b)||a.name.localeCompare(b.name);
@@ -115,9 +123,12 @@ function booleanFlag(value){
   }
   return null;
 }
-function teamGroups(team){
+function teamGroups(team,labels={}){
   const groups=[...new Set(Array.isArray(team.group)?team.group:[])];
-  if(groups.includes('unofficial')||booleanFlag(team.official)===false||booleanFlag(team.unofficial)===true){
+  for(const group of [...Object.keys(labels),'girl'])if(booleanFlag(team[group])===true&&!groups.includes(group))groups.push(group);
+  const roles={'打星':'unofficial','打星队伍':'unofficial','打星组':'unofficial','非正式':'unofficial','非正式队伍':'unofficial',unofficial:'unofficial',starred:'unofficial',stars:'unofficial','正式':'official','正式队伍':'official','正式组':'official',official:'official','女队':'girl','女生组':'girl','女生队伍':'girl',girls:'girl'};
+  for(const group of [...groups]){const role=roles[nameOf(labels[group]).trim().toLowerCase()];if(role&&!groups.includes(role))groups.push(role)}
+  if(groups.includes('unofficial')||booleanFlag(team.unofficial)===true||booleanFlag(team.official)===false&&booleanFlag(team.unofficial)!==false){
     return[...groups.filter(group=>group!=='official'&&group!=='unofficial'),'unofficial'];
   }
   if(booleanFlag(team.official)===true&&!groups.includes('official'))groups.push('official');
@@ -128,20 +139,30 @@ function normalize(raw,contestPath=''){
   const problems=(config.problems||[]).map((p,i)=>({id:String(p.id??i),label:String(p.label??String.fromCharCode(65+i)),badge:p.balloon_color||{}}));
   const entries=value=>Array.isArray(value)?value.map((v,i)=>[String(i),v]):Object.entries(value||{});
   const organizations=new Map(entries(raw.organizations).map(([id,o])=>[String(o.id??o.organization_id??id),nameOf(o.name)]));
-  const teams=entries(raw.team).map(([id,t])=>({id:String(t.id??t.team_id??id),name:nameOf(t.name??t.team_name),organization:nameOf(t.organization||organizations.get(String(t.organization_id))||t.organization_id||''),group:teamGroups(t),sortorder:Number(t.sortorder||0)}));
+  const teams=entries(raw.team).map(([id,t])=>({id:String(t.id??t.team_id??id),name:nameOf(t.name??t.team_name),organization:nameOf(t.organization||organizations.get(String(t.organization_id))||t.organization_id||''),group:teamGroups(t,config.group||{}),sortorder:Number(t.sortorder||0)}));
   const unit=config.options?.submission_timestamp_unit,divisor={second:1,s:1,millisecond:1000,ms:1000,microsecond:1000000,nanosecond:1000000000}[unit]??1;
   const scale={min:60,h:3600,d:86400}[unit]??1;
-  const runs=entries(raw.run).map(([id,r])=>({id:String(r.id??r.submission_id??id),team:String(r.team_id),problem:String(r.problem_id),time:Number(r.timestamp)/divisor*scale,status:booleanFlag(r.is_ignore)===true?'ignored':statusType(r.status)})).filter(r=>Number.isFinite(r.time)&&r.time>=0&&r.status!=='ignored');
+  const acceptedFirst=config.options?.submission_tie_break==='accepted_first'||config.options?.submission_tie_break==null&&['icpc','ccpc','provincial-contest','camp'].includes(contestPath.split('/')[0]);
+  const runs=entries(raw.run).map(([id,r])=>({id:String(r.id??r.submission_id??id),team:String(r.team_id),problem:String(r.problem_id),time:Number(r.timestamp)/divisor*scale,status:booleanFlag(r.is_ignore)===true?'ignored':statusType(r.status),...(acceptedFirst?{acceptedFirst:true}:{}),...(r.replay_sort_id!==undefined?{sortId:String(r.replay_sort_id)}:{})})).filter(r=>Number.isFinite(r.time)&&r.time>=0&&r.status!=='ignored');
   const duration=(Number(config.end_time)-Number(config.start_time))/(Number(config.start_time)>1e11?1000:1)||18000;
   const data={config,problems,teams,runs:sortRuns(runs),duration,penalty:Number(config.penalty??1200)};
   const awards=resolveMedals(data,contestPath);
   return{...data,medals:awards.counts,medalInfo:awards};
 }
 
-function medalGroupForTeam(team){
-  if(team.id===ownId||team.group.includes('unofficial'))return null;
-  if(team.group.includes('vocation'))return'vocation';
-  return team.group.includes('official')||!team.group.length?'official':null;
+function medalGroupsForTeam(team,data){
+  if(team.id===ownId||team.group.includes('unofficial'))return[];
+  const pools=data?Object.keys(medalGroups(data)):[];
+  if(pools.length){
+    const groups=pools.filter(group=>(group==='all'||team.group.includes(group)||group==='official'&&!team.group.length)&&!(group==='official'&&team.group.includes('vocation')));
+    if(team.group.includes('vocation')&&!pools.includes('all')&&!groups.includes('vocation'))groups.push('vocation');
+    return groups;
+  }
+  if(team.group.includes('vocation'))return['vocation'];
+  return team.group.includes('official')||!team.group.length?['official']:[];
+}
+function medalGroupForTeam(team,data){
+  return medalGroupsForTeam(team,data)[0]??null;
 }
 
 function medalGroups(data){
@@ -173,7 +194,7 @@ function resolveMedals(data,contestPath=''){
   const activeTeams=new Set(data.runs.filter(run=>run.time>=0&&run.time<data.duration&&problems.has(run.problem)&&(basis==='submitted'||run.status==='correct')).map(run=>run.team));
   const eligibleTeams=new Map();
   for(const team of data.teams){
-    const group=medalGroupForTeam(team);
+    const group=medalGroupForTeam(team,data);
     if(!group)continue;
     if(!eligibleTeams.has(group))eligibleTeams.set(group,new Set());
     if(activeTeams.has(team.id))eligibleTeams.get(group).add(team.id);
@@ -314,12 +335,16 @@ function* replayScores(data,history,submissions,session,elapsed,revealFrozen=fal
   const threshold=Math.min(50,Math.floor(data.teams.length*.2));
   const visible=new Set(mode==='icpc'||time>=freeze?data.problems.map(p=>p.id):data.problems.filter(p=>accepted.get(p.id).size>=threshold).map(p=>p.id));
   const ordered=[...rows.values()].sort(compareRows);
-  let officialRank=0,vocationRank=0,publicRank=0;
+  const awardRanks=new Map();let publicRank=0;
   let previousRanked=null;
   for(const row of ordered){
     row.starred=row.group.includes('unofficial')||row.id===ownId;
-    const group=medalGroupForTeam(row),eligible=group&&(!data.medalInfo?.eligibleTeams||data.medalInfo.eligibleTeams.get(group)?.has(row.id));
-    row.medalRank=!eligible?null:group==='vocation'?++vocationRank:++officialRank;
+    row.medalRanks={};
+    for(const group of medalGroupsForTeam(row,data)){
+      if(data.medalInfo?.eligibleTeams&&!data.medalInfo.eligibleTeams.get(group)?.has(row.id))continue;
+      const position=(awardRanks.get(group)||0)+1;awardRanks.set(group,position);row.medalRanks[group]=position;
+    }
+    row.medalRank=row.medalRanks[medalGroupForTeam(row,data)]??null;
     if(row.starred){row.rankLabel='*';continue}
     publicRank++;
     const tied=previousRanked&&row.sortorder===previousRanked.sortorder&&compareScores(row,previousRanked)===0;
@@ -381,14 +406,16 @@ async function responsiveStandings(data,history,submissions,session,elapsed,stil
 let standingsWorker=null,standingsWorkerDisabled=false,calculationId=0;
 function packRunColumns(runs){
   const ids=[],tables=[[],[],[]],lookups=tables.map(()=>new Map()),indices=new Uint32Array(runs.length*3),times=new Float64Array(runs.length);
+  let sortIds=null;
   for(let i=0;i<runs.length;i++){
     const run=runs[i];ids.push(run.id);times[i]=run.time;
+    if(run.sortId!==undefined){sortIds??=Array(runs.length).fill(null);sortIds[i]=run.sortId}
     for(const[field,value]of [[0,run.team],[1,run.problem],[2,run.status]]){
       if(!lookups[field].has(value)){lookups[field].set(value,tables[field].length);tables[field].push(value)}
       indices[i*3+field]=lookups[field].get(value);
     }
   }
-  return{ids,tables,indices,times};
+  return{ids,tables,indices,times,...(runs[0]?.acceptedFirst?{acceptedFirst:true}:{}),...(sortIds?{sortIds}:{})};
 }
 async function unpackRunColumns(columns,stillNeeded){
   const runs=[],{ids,tables,indices,times}=columns;let sliceStart=steadyNow();
@@ -397,33 +424,37 @@ async function unpackRunColumns(columns,stillNeeded){
       if(!stillNeeded())throw pageInterrupted();
       if(steadyNow()-sliceStart>=4){await yieldPageTask();sliceStart=steadyNow()}
     }
-    runs.push({id:ids[i],team:tables[0][indices[i*3]],problem:tables[1][indices[i*3+1]],time:times[i],status:tables[2][indices[i*3+2]]});
+    runs.push({id:ids[i],team:tables[0][indices[i*3]],problem:tables[1][indices[i*3+1]],time:times[i],status:tables[2][indices[i*3+2]],...(columns.acceptedFirst?{acceptedFirst:true}:{}),...(columns.sortIds?.[i]!=null?{sortId:columns.sortIds[i]}:{})});
   }
   return runs;
 }
 function packStandingsRows(rows,data){
   const teamLookup=new Map(data.teams.map((team,index)=>[team.id,index])),problemLookup=new Map(data.problems.map((problem,index)=>[problem.id,index]));
   const teamIndices=new Uint32Array(rows.length),scores=new Float64Array(rows.length*7);
+  const awardGroups=[...new Set(rows.flatMap(row=>Object.keys(row.medalRanks||{})))],awardRanks=new Uint32Array(rows.length*awardGroups.length);
   const count=rows.reduce((sum,row)=>sum+row.states.size,0),cellIndices=new Uint32Array(count*2),cellValues=new Float64Array(count*5);let cellIndex=0;
   rows.forEach((row,index)=>{
     teamIndices[index]=row.id===ownId?data.teams.length:teamLookup.get(row.id);
     scores.set([row.solved,row.penalty,row.lastAccepted,row.penaltySeconds??NaN,row.medalRank??NaN,row.rankLabel==='*'?NaN:Number(row.rankLabel),Number(row.starred)],index*7);
+    awardGroups.forEach((group,column)=>{awardRanks[index*awardGroups.length+column]=row.medalRanks?.[group]||0});
     for(const[problem,cell]of row.states){
       cellIndices.set([index,problemLookup.get(problem)],cellIndex*2);
       cellValues.set([cell.attempts,cell.pending,cell.accepted??NaN,cell.first,cell.frozen??NaN],cellIndex*5);cellIndex++;
     }
   });
-  return{teamIndices,scores,cellIndices,cellValues};
+  return{teamIndices,scores,cellIndices,cellValues,awardGroups,awardRanks};
 }
 async function unpackStandingsRows(columns,data,session,stillNeeded){
-  const {teamIndices,scores,cellIndices,cellValues}=columns,rows=[];let sliceStart=steadyNow();
+  const {teamIndices,scores,cellIndices,cellValues,awardGroups=[],awardRanks}=columns,rows=[];let sliceStart=steadyNow();
   const checkpoint=async()=>{if(!stillNeeded())throw pageInterrupted();if(steadyNow()-sliceStart>=4){await yieldPageTask();sliceStart=steadyNow()}};
   for(let index=0;index<teamIndices.length;index++){
     if((index&63)===0)await checkpoint();
     const team=teamIndices[index]===data.teams.length?{id:ownId,name:session.own_name,organization:'本次 VP',group:['unofficial'],sortorder:0}:data.teams[teamIndices[index]],offset=index*7;
     const row={...team,solved:scores[offset],penalty:scores[offset+1],lastAccepted:scores[offset+2],states:new Map()};
     if(!Number.isNaN(scores[offset+3]))row.penaltySeconds=scores[offset+3];
-    row.starred=Boolean(scores[offset+6]);row.medalRank=Number.isNaN(scores[offset+4])?null:scores[offset+4];
+    row.starred=Boolean(scores[offset+6]);
+    row.medalRanks={};awardGroups.forEach((group,column)=>{const rank=awardRanks[index*awardGroups.length+column];if(rank)row.medalRanks[group]=rank});
+    row.medalRank=Number.isNaN(scores[offset+4])?null:scores[offset+4];
     row.rankLabel=Number.isNaN(scores[offset+5])?'*':String(scores[offset+5]);rows.push(row);
   }
   for(let index=0;index<cellIndices.length/2;index++){
@@ -456,7 +487,7 @@ self.onmessage=({data:message})=>{
       if(view==='home')result.ordered=own?[own]:[];
       else{
         result.ordered=packStandingsRows(result.ordered,data);
-        for(const key of ['teamIndices','scores','cellIndices','cellValues'])transfer.push(result.ordered[key].buffer);
+        for(const key of ['teamIndices','scores','cellIndices','cellValues','awardRanks'])transfer.push(result.ordered[key].buffer);
       }
       value={result,ownLive,rank,...(view==='home'?{}:{packedRows:true})};
     }
@@ -564,15 +595,18 @@ function medalKind(data,group,rank){
   return rank<=cutoffs.gold?'gold':rank<=cutoffs.silver?'silver':rank<=cutoffs.bronze?'bronze':null;
 }
 
-function medalIcon(kind){
+function medalIcon(kind,group=''){
   if(!kind)return'';
-  const name={gold:'金牌',silver:'银牌',bronze:'铜牌'}[kind];
+  const name=(group?group+' · ':'')+{gold:'金牌',silver:'银牌',bronze:'铜牌'}[kind];
   return`<span class="medal ${kind}" aria-label="${name}" title="${name}"><svg viewBox="0 0 22 24" aria-hidden="true"><path class="medal-ribbon" d="M2 1h7l3.2 7.1-5.5 3.7zm11 0h7l-4.7 10.8-5.5-3.7z"/><circle cx="11" cy="15" r="8.5"/><path class="medal-star" d="m11 9.2 1.72 3.48 3.84.56-2.78 2.71.66 3.82L11 17.96l-3.44 1.81.66-3.82-2.78-2.71 3.84-.56z"/></svg></span>`;
 }
 
-function medal(data,row){
-  if(row.starred||!row.medalRank||data.medalInfo?.basis==='solved'&&!row.solved)return'';
-  return medalIcon(medalKind(data,medalGroupForTeam(row),row.medalRank));
+function medal(data,row,selectedGroup=''){
+  const primary=medalGroupForTeam(row,data),group=Object.hasOwn(medalGroups(data),selectedGroup)?selectedGroup:primary;
+  const rank=row.medalRanks?.[group]??(group===primary?row.medalRank:null);
+  if(row.starred||!rank||data.medalInfo?.basis==='solved'&&!row.solved)return'';
+  const label=nameOf(data.config.group?.[group])||({official:'正式组',vocation:'高职组',all:'全部队伍'}[group]??group);
+  return medalIcon(medalKind(data,group,rank),escapeHtml(label));
 }
 
 function projectedOfficialRank(rows,own){
@@ -584,8 +618,9 @@ const median=values=>{const sorted=values.filter(Number.isFinite).sort((a,b)=>a-
 const quantile=(values,ratio)=>{const sorted=values.filter(Number.isFinite).sort((a,b)=>a-b);if(!sorted.length)return null;const position=(sorted.length-1)*ratio,lower=Math.floor(position),upper=Math.ceil(position);return lower===upper?sorted[lower]:sorted[lower]+(sorted[upper]-sorted[lower])*(position-lower)};
 const formatAnalysisMinutes=value=>Number.isFinite(value)?`${Math.round(value)} 分钟`:'—';
 function problemAwardTiers(data,formal,problemStats){
-  const counts=medalGroups(data).official,cutoffs=medalCutoffs(counts),hasMedals=cutoffs&&cutoffs.bronze>0;
-  const official=formal.filter(row=>medalGroupForTeam(row)==='official'&&(!data.medalInfo?.eligibleTeams||data.medalInfo.eligibleTeams.get('official')?.has(row.id))).sort(compareRows);
+  const pools=medalGroups(data),keys=Object.keys(pools),group=keys.includes('official')?'official':keys.includes('all')?'all':keys.length===1?keys[0]:null;
+  const counts=pools[group],cutoffs=medalCutoffs(counts),hasMedals=cutoffs&&cutoffs.bronze>0;
+  const official=formal.filter(row=>medalGroupsForTeam(row,data).includes(group)&&(!data.medalInfo?.eligibleTeams||data.medalInfo.eligibleTeams.get(group)?.has(row.id))).sort(compareRows);
   if(!hasMedals||!official.length)return new Map();
   const cohorts={gold:official.slice(0,cutoffs.gold),silver:official.slice(cutoffs.gold,cutoffs.silver),bronze:official.slice(cutoffs.silver,cutoffs.bronze)};
   const cohortStats=Object.fromEntries(Object.entries(cohorts).map(([kind,rows])=>[kind,{count:rows.length,medianSolved:median(rows.map(row=>row.solved))}]));
@@ -602,13 +637,13 @@ function problemAwardTiers(data,formal,problemStats){
     const difficultyRank=1+solverCounts.filter(value=>value>solved).length;
     const tier=difficultyRank<=lines.bronze?'bronze':difficultyRank<=lines.silver?'silver':difficultyRank<=lines.gold?'gold':difficultyRank<=lines.cup?'cup':null;
     const cohortPasses=Object.fromEntries(Object.entries(cohorts).map(([kind,rows])=>[kind,{solved:rows.filter(row=>solvedProblem(row,item.problem.id)).length,total:rows.length}]));
-    return[item.problem.id,tier?{tier,difficultyRank,lines,cohortStats,cohortPasses,solverCount:solved,teamCount:official.length}:null];
+    return[item.problem.id,tier?{tier,difficultyRank,lines,cohortStats,cohortPasses,solverCount:solved,teamCount:official.length,awardGroupLabel:nameOf(data.config.group?.[group])||({official:'正式组',all:'全部队伍'}[group]??group)}:null];
   }));
 }
 function problemAwardIcon(info){
   if(!info)return'';
   const {tier,difficultyRank,lines,cohortPasses}=info,names={cup:'捧杯题',gold:'金牌题',silver:'银牌题',bronze:'铜牌题'},name=names[tier],passes=cohortPasses?.[tier];
-  const title=`${name}估计 · 正式组通过 ${info.solverCount}/${info.teamCount} · 难度序第 ${difficultyRank} · 铜/银/金参考题数 ${lines.bronze}/${lines.silver}/${lines.gold}（各奖牌档过题数中位数向上取整）· 冠军 ${lines.cup} 题${passes?` · 本题${name.slice(0,2)}组通过 ${passes.solved}/${passes.total}`:''} · 实际奖牌按题数与罚时计算`;
+  const title=`${name}估计 · ${escapeHtml(info.awardGroupLabel||'正式组')}通过 ${info.solverCount}/${info.teamCount} · 难度序第 ${difficultyRank} · 铜/银/金参考题数 ${lines.bronze}/${lines.silver}/${lines.gold}（各奖牌档过题数中位数向上取整）· 冠军 ${lines.cup} 题${passes?` · 本题${name.slice(0,2)}组通过 ${passes.solved}/${passes.total}`:''} · 实际奖牌按题数与罚时计算`;
   const svg=tier==='cup'?'<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2h8v2h2c0 3-1.4 4.6-4 5.1-.4.5-.9.8-1.4 1V12H12v2H4v-2h3.4v-1.9c-.5-.2-1-.5-1.4-1C3.4 8.6 2 7 2 4h2zm8 3V4h1c-.1 1.8-.8 2.8-2.2 3.3.6-.8 1-1.5 1.2-2.3M4 5c.2.8.6 1.5 1.2 2.3C3.8 6.8 3.1 5.8 3 4h1z"/></svg>':'<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1h4l1.3 4L5 7zM9 1h4l-2 6-3.3-2z"/><circle cx="8" cy="10" r="4.4"/><path class="tier-star" d="m8 7.4.8 1.6 1.8.3-1.3 1.2.3 1.8L8 11.4l-1.6.9.3-1.8-1.3-1.2L7.2 9z"/></svg>';
   return`<span class="problem-tier-icon ${tier}" aria-label="${name}" title="${title}">${svg}</span>`;
 }
@@ -993,7 +1028,7 @@ function sendAttemptState(row,now){
 function medalNoticeText(data){
   const groups=Object.entries(medalGroups(data)).filter(([,counts])=>counts&&['gold','silver','bronze'].some(key=>Number(counts[key])>0));
   const source=data.medalInfo?.source,suffix=source==='preset'?'（自动计算）':source==='estimated'?'（自动估算）':'';
-  if(groups.length)return`奖牌：${groups.map(([group,counts])=>`${group==='official'?'正式组':group==='vocation'?'高职组':group} 金${counts.gold||0}/银${counts.silver||0}/铜${counts.bronze||0}`).join('；')}${suffix}`;
+  if(groups.length)return`奖牌：${groups.map(([group,counts])=>`${nameOf(data.config.group?.[group])||({official:'正式组',vocation:'高职组',all:'全部队伍'}[group]??group)} 金${counts.gold||0}/银${counts.silver||0}/铜${counts.bronze||0}`).join('；')}${suffix}`;
   return source==='unsupported'?'奖牌：未识别配置':data.medalInfo?.eligibleTeams?'奖牌：暂无有效队伍':'奖牌：未设置';
 }
 
@@ -1052,13 +1087,13 @@ function scoreboardRowSignature(row,problems,result,session){
 
 function prepareScoreboardRow(row,data,result,session){
   const problems=session.mode==='ccpc'&&result.time<result.freeze?problemOrder(row,data,result.visible):data.problems;
-  const signature=scoreboardRowSignature(row,problems,result,session);
+  const awardGroup=$('groupFilter').value,signature=scoreboardRowSignature(row,problems,result,session)+'|'+awardGroup;
   let node=scoreboardRows.get(row.id);
   if(!node){node=document.createElement('tr');node.dataset.teamId=row.id;scoreboardRows.set(row.id,node)}
   if(node.__xcpcSignature!==signature){
     const rank=row.displayRankLabel??row.rankLabel,rankTitle=row.starred?'打星队伍，不计正式名次':'完整榜单中的正式名次';
     node.className=`${row.id===ownId?'own':''} ${row.starred?'starred':''}`;
-    node.innerHTML=`<td class="rank" title="${rankTitle}">${medal(data,row)}${escapeHtml(rank)}</td><td class="team"><strong>${row.starred?'<span class="star-mark" title="打星队伍，不占正式队伍奖牌名额">★ </span>':''}${escapeHtml(row.name)}</strong><small>${escapeHtml(row.organization)}</small></td><td class="solved">${row.solved}</td><td class="penalty">${formatPenalty(row.penalty)}</td>${problems.map(problem=>`<td class="problem">${cellHtml(row,problem,result.firstSolve,row.id===ownId&&session.mode==='ccpc'&&!result.visible.has(problem.id))}</td>`).join('')}`;
+    node.innerHTML=`<td class="rank" title="${rankTitle}">${medal(data,row,awardGroup)}${escapeHtml(rank)}</td><td class="team"><strong>${row.starred?'<span class="star-mark" title="打星队伍，不占正式队伍奖牌名额">★ </span>':''}${escapeHtml(row.name)}</strong><small>${escapeHtml(row.organization)}</small></td><td class="solved">${row.solved}</td><td class="penalty">${formatPenalty(row.penalty)}</td>${problems.map(problem=>`<td class="problem">${cellHtml(row,problem,result.firstSolve,row.id===ownId&&session.mode==='ccpc'&&!result.visible.has(problem.id))}</td>`).join('')}`;
     node.__xcpcSignature=signature;
   }
   return node;
@@ -1755,7 +1790,7 @@ async function refreshDebugTime(){
 }
 
 const calculationFunctions={statusType,contestMinute,compareRuns,sortRuns,compareScores,compareRows,submissionContestTime,isLocalSendAttempt,
-  ownRuns,addAcceptedPenalty,mergeRuns,replayScores,compute,medalGroupForTeam,projectedOfficialRank,
+  ownRuns,addAcceptedPenalty,mergeRuns,replayScores,compute,medalGroupForTeam,medalGroupsForTeam,projectedOfficialRank,
   median,quantile,medalGroups,medalCutoffs,problemAwardTiers,scoreBetter,buildRankTrajectory,buildContestAnalysis,
   nameOf,hash,booleanFlag,teamGroups,normalize,resolveMedals,adjustedRunSteps,adjustedRuns,packRunColumns,packStandingsRows};
 $('catalogSearch').oninput=renderCatalog;

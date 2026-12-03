@@ -31,6 +31,11 @@ STATUS = {
     **dict.fromkeys(("IGNORED", "SKIPPED", "CANCELED", "CANCELLED", "SYSTEM_ERROR", "UKE",
                     "JUDGEMENT_FAILED", "CONFIGURATION_ERROR", "FILE_ERROR", "TOO_LATE"), "IGNORED"),
 }
+GROUP_ROLES = {"打星": "unofficial", "打星队伍": "unofficial", "打星组": "unofficial",
+               "非正式": "unofficial", "非正式队伍": "unofficial", "unofficial": "unofficial",
+               "starred": "unofficial", "stars": "unofficial", "正式": "official",
+               "正式队伍": "official", "正式组": "official", "official": "official",
+               "女队": "girl", "女生组": "girl", "女生队伍": "girl", "girls": "girl"}
 
 
 def text(value):
@@ -116,12 +121,13 @@ def boolean_flag(value):
     return None
 
 
-def normalize_xcpcio(raw, allow_empty_teams=False):
+def normalize_xcpcio(raw, allow_empty_teams=False, *, public_export=False):
     if not isinstance(raw, dict) or not isinstance(raw.get("config"), dict):
         raise ValueError("XCPCIO 数据缺少 config.json")
     if "run" not in raw:
         raise ValueError("缺少逐次提交 run.json；只有最终榜单不能用于重放")
     config = copy.deepcopy(raw["config"])
+    warnings = list(config.get("replay_warnings") or [])
     start = epoch_seconds(config.get("start_time"), "start_time")
     end = epoch_seconds(config.get("end_time"), "end_time")
     if not 0 < end - start <= 7 * 86400:
@@ -141,6 +147,10 @@ def normalize_xcpcio(raw, allow_empty_teams=False):
     if not isinstance(unit, str) or unit not in UNITS:
         raise ValueError(f"不支持的提交时间单位：{unit}")
     config["options"] = {**options, "submission_timestamp_unit": "second"}
+    if public_export:
+        # Match XCPCIO Submission.compare for historical records whose times
+        # may be rounded: an AC precedes errors from that team at the same time.
+        config["options"]["submission_tie_break"] = "accepted_first"
     config["penalty"] = number(config.get("penalty", 1200), "penalty")
     if config["penalty"] < 0:
         raise ValueError("罚时时间不能为负数")
@@ -148,6 +158,12 @@ def normalize_xcpcio(raw, allow_empty_teams=False):
     if freeze is None and config.get("freeze_time") is not None:
         freeze = end - epoch_seconds(config["freeze_time"], "freeze_time")
     config["frozen_time"] = number(freeze or 0, "frozen_time")
+    # Xi'an 2025 uses milliseconds for its epochs, submissions and freeze duration.
+    if (public_export and config["frozen_time"] > end - start
+            and isinstance(raw["config"].get("start_time"), (int, float)) and raw["config"]["start_time"] > 10**11
+            and unit == "millisecond" and 0 <= config["frozen_time"] / 1000 <= end - start):
+        config["frozen_time"] /= 1000
+        warnings.append("源数据的封榜时长使用毫秒，已换算为秒。")
     if not 0 <= config["frozen_time"] <= end - start:
         raise ValueError("封榜时长超出比赛范围")
     runs = records(raw["run"], "run")
@@ -178,6 +194,9 @@ def normalize_xcpcio(raw, allow_empty_teams=False):
         problem_ids.add(pid)
         labels.add(label)
         config["problems"].append({**problem, "id": pid, "label": label})
+    group_labels = config.get("group") or {}
+    if not isinstance(group_labels, dict):
+        raise ValueError("config.group 必须是按分组编号索引的对象")
     teams, team_ids = [], set()
     for key, team in records(raw.get("team"), "team"):
         tid = identifier(team.get("id", team.get("team_id", key)), "team")
@@ -190,7 +209,15 @@ def normalize_xcpcio(raw, allow_empty_teams=False):
         if not isinstance(groups, list) or any(not isinstance(g, str) for g in groups):
             raise ValueError(f"队伍 {tid} 的 group 必须是字符串数组")
         groups = list(dict.fromkeys(groups))
-        if "unofficial" in groups or boolean_flag(team.get("official")) is False or boolean_flag(team.get("unofficial")) is True:
+        for group in dict.fromkeys([*group_labels, "girl"]):
+            if boolean_flag(team.get(group)) is True and group not in groups:
+                groups.append(group)
+        for group in list(groups):
+            role = GROUP_ROLES.get(text(group_labels.get(group)).strip().lower())
+            if role and role not in groups:
+                groups.append(role)
+        if ("unofficial" in groups or boolean_flag(team.get("unofficial")) is True
+                or boolean_flag(team.get("official")) is False and boolean_flag(team.get("unofficial")) is not False):
             groups = [g for g in groups if g not in ("official", "unofficial")] + ["unofficial"]
         elif boolean_flag(team.get("official")) is True and "official" not in groups:
             groups.append("official")
@@ -199,8 +226,15 @@ def normalize_xcpcio(raw, allow_empty_teams=False):
     if not teams and not allow_empty_teams:
         raise ValueError("比赛没有队伍记录")
     normalized_runs, run_ids, jury_records = [], set(), 0
+    explicit_ids = {str(r.get("id", r.get("submission_id"))) for _, r in runs if "id" in r or "submission_id" in r}
     for key, run in runs:
         rid = identifier(run.get("id", run.get("submission_id", key)), "run")
+        original_sort_id = rid
+        if "id" not in run and "submission_id" not in run:
+            # Merged boards mix real IDs with rows that have no source ID.
+            # Array offsets must never replace a different real submission.
+            while rid in explicit_ids or rid in run_ids:
+                rid = "row:" + rid
         if rid in run_ids:
             raise ValueError(f"提交 ID 重复：{rid}")
         run_ids.add(rid)
@@ -208,16 +242,19 @@ def normalize_xcpcio(raw, allow_empty_teams=False):
         pid = identifier(run.get("problem_id"), f"提交 {rid} problem_id")
         # Some official XCPCIO exports include submissions from the judge
         # account (e.g. Hangzhou 2024), which is absent from the team roster.
-        if tid not in team_ids and tid.lower() in ("domjudge", "admin", "jury", "system"):
+        if tid not in team_ids and (public_export or tid.lower() in ("domjudge", "admin", "jury", "system")):
             jury_records += 1
             continue
         if tid not in team_ids or pid not in problem_ids:
             raise ValueError(f"提交 {rid} 引用了不存在的队伍或题目：{tid} / {pid}")
         normalized_runs.append({**run, "id": rid, "team_id": tid, "problem_id": pid,
+                                **({"replay_sort_id": original_sort_id} if rid != original_sort_id else {}),
                                 "timestamp": number(run.get("timestamp"), f"提交 {rid} timestamp") * UNITS[unit],
                                 "status": "IGNORED" if boolean_flag(run.get("is_ignore")) is True else verdict(run.get("status"), f"提交 {rid}")})
     if jury_records:
-        config["replay_warnings"] = [f"忽略 {jury_records} 条不属于参赛队伍的裁判账号提交。"]
+        warnings.append(f"忽略 {jury_records} 条不在参赛队伍名单中的账号提交。")
+    if warnings:
+        config["replay_warnings"] = list(dict.fromkeys(warnings))
     result = {"config": config, "team": teams, "run": normalized_runs}
     organizations = raw.get("organizations")
     if organizations is None and isinstance(config.get("organizations"), list):

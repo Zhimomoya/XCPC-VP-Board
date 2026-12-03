@@ -32,6 +32,7 @@ LEGACY_BASE = "https://board.xcpcio.com/data/"
 DATA_BASES = (BASE, "https://raw.githubusercontent.com/xcpcio/board-data/main/data/")
 CATALOG_URL = BASE + "index/contest_list.json"
 CATALOG_SCHEMA_VERSION = 7
+MAX_REMOTE_JSON = 64 * 1024 * 1024
 HOST = "127.0.0.1"
 SESSION_FILE = DATA / "session.json"
 SUBMISSION_FILE = DATA / "qoj_submissions.json"
@@ -60,10 +61,10 @@ def now_ms():
 def fetch_json(url: str):
     request = urllib.request.Request(url, headers={"User-Agent": "XCPC-VP-Board/0.1"})
     with urllib.request.urlopen(request, timeout=25) as response:
-        if int(response.headers.get("Content-Length", 0)) > 20_000_000:
+        if int(response.headers.get("Content-Length", 0)) > MAX_REMOTE_JSON:
             raise ValueError("文件过大")
-        data = response.read(20_000_001)
-    if len(data) > 20_000_000:
+        data = response.read(MAX_REMOTE_JSON + 1)
+    if len(data) > MAX_REMOTE_JSON:
         raise ValueError("文件过大")
     return json.loads(data)
 
@@ -128,7 +129,7 @@ def download_contest(path: str):
             result["organizations"] = fetch_json(organization_url)
         except (urllib.error.URLError, ValueError, json.JSONDecodeError):
             pass
-    result = normalize_xcpcio(result)
+    result = normalize_xcpcio(result, public_export=True)
     if not result["run"]:
         raise ValueError("XCPCIO 没有提供逐次提交记录，暂不能重放这场比赛")
     source = {"kind": "xcpcio", "format": "xcpcio", "source_url": base + path + "/config.json", "downloaded_at_ms": now_ms()}
@@ -196,7 +197,11 @@ def load_contest(path: str):
         # Preserve older locally created training boards without an opponent
         # roster; newly imported/downloaded history is checked more strictly.
         result["config"].setdefault("contest_name", path)
-        return normalize_xcpcio(result, allow_empty_teams=True)
+        source = read_json(folder / "source.json", {})
+        if not isinstance(source, dict):
+            source = {}
+        public_export = source.get("kind") == "xcpcio" or not source and folder.relative_to(DATA / "contests").parts[0] in ("icpc", "ccpc", "provincial-contest", "camp")
+        return normalize_xcpcio(result, allow_empty_teams=True, public_export=public_export)
 
 
 def contest_payload(path):
